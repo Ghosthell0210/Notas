@@ -1,4 +1,4 @@
-import { Bell, Check, Clock, Menu, Plus } from 'lucide-react';
+import { Bell, CalendarPlus, Check, Clock, Menu, Plus } from 'lucide-react';
 import type { Note } from '../types';
 import {
   computeSnoozeIso,
@@ -16,6 +16,7 @@ interface RemindersViewProps {
   onOpenMobileMenu: () => void;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotifications: () => void;
+  onSendToCalendar?: (note: Note) => void;
 }
 
 export function RemindersView({
@@ -26,6 +27,7 @@ export function RemindersView({
   onOpenMobileMenu,
   notificationPermission,
   onRequestNotifications,
+  onSendToCalendar,
 }: RemindersViewProps) {
   const withReminders = notes.filter((n) => !n.archived && n.reminder?.dueAt);
   const groups = {
@@ -217,6 +219,17 @@ export function RemindersView({
                               >
                                 Mañana
                               </button>
+                              {onSendToCalendar && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSendToCalendar(note)}
+                                  title="Añadir a Google Calendar"
+                                  aria-label="Añadir a Google Calendar"
+                                  className="p-1.5 text-[#8B97A8] hover:text-[#6366F1] bg-[#171C22] border border-[#232A33] rounded-md transition-colors"
+                                >
+                                  <CalendarPlus className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>

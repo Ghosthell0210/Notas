@@ -8,6 +8,7 @@ import com.claridad.notes.data.local.NoteDao
 import com.claridad.notes.data.local.NoteEntity
 import com.claridad.notes.data.model.NoteTask
 import com.claridad.notes.data.model.RepeatOption
+import com.claridad.notes.diag.AppLogger
 import com.claridad.notes.domain.AppPolicies
 import com.claridad.notes.reminders.ReminderEngine
 import com.claridad.notes.reminders.ReminderScheduler
@@ -45,10 +46,13 @@ class NotesRepository(
             )
         )
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i("Repo", "seedIfEmpty created welcome note")
     }
 
     suspend fun purgeExpiredTrash(): Int {
-        return dao.purgeTrashOlderThan(AppPolicies.trashCutoffMs(System.currentTimeMillis()))
+        val purged = dao.purgeTrashOlderThan(AppPolicies.trashCutoffMs(System.currentTimeMillis()))
+        if (purged > 0) AppLogger.i("Repo", "purgeExpiredTrash removed=$purged")
+        return purged
     }
 
     suspend fun save(note: NoteEntity) {
@@ -73,6 +77,10 @@ class NotesRepository(
                     previous.content.take(120) != updated.content.take(120)
                 ))
         if (alarmChanged) {
+            AppLogger.d(
+                "Repo",
+                "save id=${updated.id} alarmChanged=true due=${updated.reminderDueAtMs} repeat=${updated.reminderRepeat} archived=${updated.archived} deleted=${updated.deletedAtMs != null}"
+            )
             ReminderScheduler.schedule(context, updated)
             ClaridadWidgetProvider.refreshAll(context)
         }
@@ -85,6 +93,7 @@ class NotesRepository(
         ReminderScheduler.cancel(context, noteId)
         dao.upsert(trashed)
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i("Repo", "moveToTrash id=$noteId")
         return existing
     }
 
@@ -98,6 +107,7 @@ class NotesRepository(
         dao.upsert(restored)
         ReminderScheduler.schedule(context, restored)
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i("Repo", "restoreFromTrash id=$noteId due=${restored.reminderDueAtMs}")
         return restored
     }
 
@@ -105,18 +115,23 @@ class NotesRepository(
         ReminderScheduler.cancel(context, noteId)
         dao.deleteById(noteId)
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i("Repo", "deletePermanently id=$noteId")
     }
 
     suspend fun emptyTrash(): Int {
         val deleted = dao.emptyTrash()
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i("Repo", "emptyTrash removed=$deleted")
         return deleted
     }
 
     suspend fun getById(noteId: String): NoteEntity? = dao.getById(noteId)
 
     suspend fun exportBackupJson(): String {
-        return BackupManager.exportToJson(dao.getAllOnce().filter { it.deletedAtMs == null })
+        val active = dao.getAllOnce().filter { it.deletedAtMs == null }
+        val json = BackupManager.exportToJson(active)
+        AppLogger.i("Backup", "export count=${active.size} chars=${json.length}")
+        return json
     }
 
     suspend fun importBackupJson(rawJson: String, replaceAll: Boolean): ImportSummary {
@@ -149,6 +164,10 @@ class NotesRepository(
 
         toSchedule.forEach { ReminderScheduler.schedule(context, it) }
         ClaridadWidgetProvider.refreshAll(context)
+        AppLogger.i(
+            "Backup",
+            "import replaceAll=$replaceAll totalInFile=${summary.totalInFile} imported=${summary.importedOrUpdated} kept=${summary.keptExisting}"
+        )
         return summary
     }
 }

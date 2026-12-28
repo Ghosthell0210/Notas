@@ -2,13 +2,15 @@ package com.claridad.notes
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
-import android.util.Log
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -54,9 +56,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.claridad.notes.data.local.AppPrefs
+import com.claridad.notes.diag.AppLogger
+import com.claridad.notes.diag.LogSanitizer
 import com.claridad.notes.domain.AppPolicies
 import com.claridad.notes.reminders.ReminderScheduler
 import com.claridad.notes.ui.AiPreviewDialog
@@ -90,23 +95,29 @@ class MainActivity : FragmentActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* handled gracefully by Android */ }
+    ) { granted ->
+        AppLogger.i(TAG, "POST_NOTIFICATIONS permission result granted=$granted")
+    }
 
     private val speechLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        AppLogger.i(TAG, "speechLauncher resultCode=${result.resultCode} append=$voiceTargetAppend")
         if (result.resultCode == Activity.RESULT_OK) {
             val spoken = result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
                 ?.trim()
                 .orEmpty()
+            AppLogger.i(TAG, "speechLauncher textLen=${spoken.length}")
             if (spoken.isNotEmpty()) {
                 if (voiceTargetAppend && viewModel.selectedNote.value != null) {
                     viewModel.appendDictatedText(spoken)
                 } else {
                     viewModel.createNoteFromIncomingText(title = "", content = spoken, autoAnalyze = true)
                 }
+            } else {
+                viewModel.postMessage("No se reconoció texto en el dictado.")
             }
         }
     }
@@ -127,6 +138,14 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val saveLogLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            writeLogToUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = AppPrefs(this)
@@ -134,6 +153,7 @@ class MainActivity : FragmentActivity() {
         backupDismissedUntilState = prefs.backupReminderDismissedUntilMs
         biometricEnabledState = prefs.biometricLockEnabled
         unlockedState = !(biometricEnabledState && isBiometricAvailable())
+        AppLogger.i(TAG, "onCreate savedInstance=${savedInstanceState != null} action=${intent?.action} biometricEnabled=$biometricEnabledState unlocked=$unlockedState")
 
         requestNotificationPermissionIfNeeded()
         handleIncomingIntent(intent)
@@ -196,19 +216,19 @@ class MainActivity : FragmentActivity() {
                             NavigationBar(containerColor = ClaridadColors.Surface) {
                                 NavigationBarItem(
                                     selected = tab == 0,
-                                    onClick = { tab = 0 },
+                                    onClick = { tab = 0; AppLogger.d(TAG, "Tab -> Notas") },
                                     icon = { Icon(Icons.Default.Description, contentDescription = null) },
                                     label = { Text("Notas") }
                                 )
                                 NavigationBarItem(
                                     selected = tab == 1,
-                                    onClick = { tab = 1 },
+                                    onClick = { tab = 1; AppLogger.d(TAG, "Tab -> Recordatorios") },
                                     icon = { Icon(Icons.Default.Notifications, contentDescription = null) },
                                     label = { Text("Recordatorios") }
                                 )
                                 NavigationBarItem(
                                     selected = tab == 2,
-                                    onClick = { tab = 2 },
+                                    onClick = { tab = 2; AppLogger.d(TAG, "Tab -> IA") },
                                     icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
                                     label = { Text("IA") }
                                 )
@@ -305,6 +325,9 @@ class MainActivity : FragmentActivity() {
                             it.deletedAtMs == null && !it.archived && it.reminderDueAtMs != null && !it.reminderCompleted
                         }
                         val bioAvailable = isBiometricAvailable()
+                        var logRefreshTick by remember { mutableIntStateOf(0) }
+                        val logStats = remember(logRefreshTick) { AppLogger.getStats() }
+                        val recentLogs = remember(logRefreshTick) { AppLogger.getRecentLines(12) }
                         BackupDialog(
                             totalNotes = notes.count { it.deletedAtMs == null },
                             archivedNotes = archivedCount,
@@ -316,11 +339,25 @@ class MainActivity : FragmentActivity() {
                             onToggleBiometric = { enabled ->
                                 prefs.biometricLockEnabled = enabled
                                 biometricEnabledState = enabled
+                                AppLogger.i(TAG, "Biometric lock set to $enabled")
                                 viewModel.postMessage(
                                     if (enabled) "Bloqueo con huella/PIN activado" else "Bloqueo desactivado"
                                 )
                             },
                             geminiConfigured = viewModel.geminiConfigured,
+                            logStats = logStats,
+                            recentLogLines = recentLogs,
+                            onShareLog = { shareDiagnosticLog() },
+                            onSaveLog = {
+                                val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
+                                saveLogLauncher.launch("claridad-notes-log-$stamp.txt")
+                            },
+                            onCopyLog = { copyDiagnosticLog() },
+                            onClearLog = {
+                                AppLogger.clear(this@MainActivity)
+                                logRefreshTick++
+                                viewModel.postMessage("Registro de diagnóstico limpiado.")
+                            },
                             onExportBackup = {
                                 showBackupDialog = false
                                 val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -351,6 +388,7 @@ class MainActivity : FragmentActivity() {
         if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
             val sharedTitle = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+            AppLogger.i(TAG, "Incoming ACTION_SEND textLen=${sharedText.length} titleLen=${sharedTitle.length}")
             if (sharedText.isNotEmpty()) {
                 viewModel.createNoteFromIncomingText(sharedTitle, sharedText, autoAnalyze = false)
                 intent.action = null
@@ -359,13 +397,15 @@ class MainActivity : FragmentActivity() {
         }
 
         // Handle quick actions from home screen widget
-        when (intent.getStringExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)) {
+        when (val quick = intent.getStringExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)) {
             ClaridadWidgetProvider.QUICK_NEW_NOTE -> {
+                AppLogger.i(TAG, "Widget quick action=$quick")
                 viewModel.createNewNote()
                 intent.removeExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)
                 return
             }
             ClaridadWidgetProvider.QUICK_NEW_VOICE -> {
+                AppLogger.i(TAG, "Widget quick action=$quick unlocked=$unlockedState")
                 intent.removeExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)
                 if (unlockedState) launchVoiceInput(appendToCurrent = false)
                 return
@@ -374,11 +414,13 @@ class MainActivity : FragmentActivity() {
 
         // Handle notification deep link
         val noteId = intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_ID) ?: return
+        AppLogger.i(TAG, "Deep link noteId=$noteId")
         viewModel.openNoteById(noteId)
     }
 
     private fun launchVoiceInput(appendToCurrent: Boolean) {
         voiceTargetAppend = appendToCurrent
+        AppLogger.i(TAG, "Launching speech recognizer append=$appendToCurrent")
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
@@ -387,7 +429,7 @@ class MainActivity : FragmentActivity() {
         runCatching {
             speechLauncher.launch(intent)
         }.onFailure { err ->
-            Log.w(TAG, "Speech recognizer unavailable", err)
+            AppLogger.w(TAG, "Speech recognizer unavailable", err)
             viewModel.postMessage("Este teléfono no tiene dictado por voz disponible.")
         }
     }
@@ -402,6 +444,7 @@ class MainActivity : FragmentActivity() {
 
     private fun promptBiometricUnlock() {
         if (!isBiometricAvailable()) {
+            AppLogger.w(TAG, "Biometric unavailable during unlock prompt; unlocking")
             unlockedState = true
             return
         }
@@ -411,11 +454,16 @@ class MainActivity : FragmentActivity() {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    AppLogger.i(TAG, "Biometric auth succeeded")
                     unlockedState = true
                 }
 
+                override fun onAuthenticationFailed() {
+                    AppLogger.w(TAG, "Biometric auth failed (attempt not recognized)")
+                }
+
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    Log.w(TAG, "Biometric auth error=$errorCode msg=$errString")
+                    AppLogger.w(TAG, "Biometric auth error=$errorCode msg=$errString")
                 }
             }
         )
@@ -427,6 +475,68 @@ class MainActivity : FragmentActivity() {
             )
             .build()
         prompt.authenticate(info)
+    }
+
+    private fun shareDiagnosticLog() {
+        lifecycleScope.launch {
+            runCatching {
+                val file = withContext(Dispatchers.IO) { AppLogger.buildExportFile(this@MainActivity) }
+                val uri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "${applicationContext.packageName}.fileprovider",
+                    file
+                )
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Claridad Notes — Log de diagnóstico")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(sendIntent, "Compartir log de diagnóstico"))
+            }.onFailure { err ->
+                AppLogger.e(TAG, "Failed sharing diagnostic log", err)
+                viewModel.postMessage("No se pudo compartir el log: ${err.message ?: "error inesperado"}")
+            }
+        }
+    }
+
+    private fun writeLogToUri(uri: Uri) {
+        lifecycleScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val logText = AppLogger.buildExportText(this@MainActivity)
+                    val out = contentResolver.openOutputStream(uri)
+                        ?: error("No se pudo abrir el archivo de destino.")
+                    out.use { stream ->
+                        stream.write(logText.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }.onSuccess {
+                AppLogger.i(TAG, "Diagnostic log saved to SAF URI")
+                viewModel.postMessage("Log guardado correctamente. Ya puedes enviármelo.")
+            }.onFailure { err ->
+                AppLogger.e(TAG, "Diagnostic log save failed", err)
+                viewModel.postMessage("No se pudo guardar el log: ${err.message ?: "error inesperado"}")
+            }
+        }
+    }
+
+    private fun copyDiagnosticLog() {
+        lifecycleScope.launch {
+            runCatching {
+                val text = withContext(Dispatchers.IO) {
+                    LogSanitizer.truncateForClipboard(AppLogger.buildExportText(this@MainActivity))
+                }
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Claridad Notes Log", text))
+            }.onSuccess {
+                AppLogger.i(TAG, "Diagnostic log copied to clipboard")
+                viewModel.postMessage("Log copiado al portapapeles.")
+            }.onFailure { err ->
+                AppLogger.e(TAG, "Diagnostic log copy failed", err)
+                viewModel.postMessage("No se pudo copiar el log: ${err.message ?: "error inesperado"}")
+            }
+        }
     }
 
     private fun writeBackupToUri(uri: Uri) {
@@ -444,9 +554,10 @@ class MainActivity : FragmentActivity() {
                 val now = System.currentTimeMillis()
                 prefs.lastBackupExportMs = now
                 lastBackupExportState = now
+                AppLogger.i(TAG, "Backup exported successfully to SAF URI")
                 viewModel.postMessage("Copia de seguridad exportada correctamente.")
             }.onFailure { err ->
-                Log.w(TAG, "Backup export failed", err)
+                AppLogger.e(TAG, "Backup export failed", err)
                 viewModel.postMessage("No se pudo exportar la copia: ${err.message ?: "error inesperado"}")
             }
         }
@@ -468,9 +579,10 @@ class MainActivity : FragmentActivity() {
                 }
                 raw
             }.onSuccess { rawJson ->
+                AppLogger.i(TAG, "Backup read ok chars=${rawJson.length} replaceAll=$replaceAll")
                 viewModel.importBackupJson(rawJson, replaceAll)
             }.onFailure { err ->
-                Log.w(TAG, "Backup import read failed", err)
+                AppLogger.e(TAG, "Backup import read failed", err)
                 viewModel.postMessage("No se pudo leer la copia: ${err.message ?: "error inesperado"}")
             }
         }

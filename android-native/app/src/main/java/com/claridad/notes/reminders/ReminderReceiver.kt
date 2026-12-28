@@ -5,11 +5,12 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.claridad.notes.ClaridadApp
 import com.claridad.notes.MainActivity
 import com.claridad.notes.data.local.AppDatabase
+import com.claridad.notes.diag.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -22,8 +23,10 @@ class ReminderReceiver : BroadcastReceiver() {
             .takeIf { it > 0L }
 
         val pendingResult = goAsync()
+        AppLogger.i(TAG, "onReceive action=${action ?: "ALARM_FIRE"} noteId=$noteId occ=$firedOccurrenceMs")
         CoroutineScope(Dispatchers.IO).launch {
             try {
+                AppLogger.init(context)
                 val dao = AppDatabase.getInstance(context).noteDao()
                 val note = dao.getById(noteId)
                 val nowMs = System.currentTimeMillis()
@@ -44,6 +47,8 @@ class ReminderReceiver : BroadcastReceiver() {
                             dao.upsert(updated)
                             ReminderScheduler.schedule(context, updated)
                         }
+                    } else {
+                        AppLogger.w(TAG, "Action $action ignored: note not found id=$noteId")
                     }
                     nm.cancel(noteId.hashCode())
                     return@launch
@@ -51,6 +56,7 @@ class ReminderReceiver : BroadcastReceiver() {
 
                 // Alarm fired: verify note is still active and broadcast isn't stale before notifying
                 if (!ReminderEngine.shouldNotifyForAlarm(note, firedOccurrenceMs, nowMs)) {
+                    AppLogger.i(TAG, "Skipped stale/inactive alarm id=$noteId occ=$firedOccurrenceMs noteFound=${note != null}")
                     return@launch
                 }
 
@@ -63,6 +69,8 @@ class ReminderReceiver : BroadcastReceiver() {
                         intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_BODY).orEmpty()
                     }
                 }
+                val notifEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+                AppLogger.i(TAG, "Showing notification id=$noteId notifEnabled=$notifEnabled")
                 showNotification(context, nm, noteId, title, body, firedOccurrenceMs)
 
                 val advanced = ReminderEngine.onReminderFired(
@@ -75,7 +83,7 @@ class ReminderReceiver : BroadcastReceiver() {
                     ReminderScheduler.schedule(context, advanced)
                 }
             } catch (err: Exception) {
-                Log.w(TAG, "Failed handling reminder broadcast action=$action", err)
+                AppLogger.e(TAG, "Failed handling reminder broadcast action=$action noteId=$noteId", err)
             } finally {
                 pendingResult.finish()
             }

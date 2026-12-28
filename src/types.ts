@@ -91,5 +91,5 @@ export interface UserSettings {
   updatedAt: string;
 }
 
-export type SidebarView = 'all' | 'reminders' | 'pinned' | 'archived' | 'category';
+export type SidebarView = 'all' | 'reminders' | 'calendar' | 'pinned' | 'archived' | 'category';
 export type ListFilter = 'all' | 'reminders' | 'tasks';

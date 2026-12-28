@@ -2,12 +2,12 @@ package com.claridad.notes.ui
 
 import android.app.Application
 import android.database.sqlite.SQLiteFullException
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.claridad.notes.ClaridadApp
 import com.claridad.notes.data.ai.GeminiResponseParser
 import com.claridad.notes.data.local.NoteEntity
+import com.claridad.notes.diag.AppLogger
 import com.claridad.notes.data.model.AiAnalysisResult
 import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.NoteTask
@@ -83,7 +83,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     private fun runStorageOp(action: String, block: suspend () -> Unit) {
         viewModelScope.launch {
             runCatching { block() }.onFailure { err ->
-                Log.w(TAG, "Storage operation failed: $action", err)
+                AppLogger.e(TAG, "Storage operation failed: $action", err)
                 _notice.value = StatusNotice(
                     if (err is SQLiteFullException) {
                         "Almacenamiento insuficiente en el teléfono. Libera espacio para guardar cambios."
@@ -157,6 +157,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         )
         _selectedNote.value = note
         runStorageOp("createIncoming") { repo.save(note) }
+        AppLogger.i("VM", "createNoteFromIncomingText contentLen=${cleanContent.length} autoAnalyze=$autoAnalyze")
         if (autoAnalyze && geminiConfigured) {
             analyzeCurrentNote()
         }
@@ -296,9 +297,10 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 repo.gemini.analyzeNote(note.title, note.content, categories)
             }.onSuccess { result ->
+                AppLogger.i("VM", "analyzeCurrentNote ok hasReminder=${result.detectedReminder.hasReminder} repeat=${result.detectedReminder.repeat} tasks=${result.tasks.size}")
                 _preview.value = PreviewState(open = true, loading = false, result = result)
             }.onFailure { err ->
-                Log.w(TAG, "AI analysis failed", err)
+                AppLogger.e(TAG, "AI analysis failed", err)
                 _preview.value = PreviewState(
                     open = true,
                     loading = false,
@@ -397,7 +399,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 postMessage("${action.label} completado")
             }.onFailure { err ->
-                Log.w(TAG, "AI quick action failed: $action", err)
+                AppLogger.e(TAG, "AI quick action failed: $action", err)
                 postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _quickBusy.value = null
@@ -412,11 +414,12 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 repo.gemini.semanticSearch(query, notes.value.filter { !it.archived && it.deletedAtMs == null })
             }.onSuccess { matches ->
                 _semanticMatches.value = matches
+                AppLogger.i("VM", "semanticSearch ok matches=${matches.size}")
                 if (matches.isEmpty()) {
                     postMessage("No se encontraron notas relacionadas.")
                 }
             }.onFailure { err ->
-                Log.w(TAG, "AI semantic search failed", err)
+                AppLogger.e(TAG, "AI semantic search failed", err)
                 postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _searchBusy.value = false
@@ -443,7 +446,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                     text = reply
                 )
             }.onFailure { err ->
-                Log.w(TAG, "AI chat failed", err)
+                AppLogger.e(TAG, "AI chat failed", err)
                 postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _chatBusy.value = false
@@ -510,7 +513,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
             }.onFailure { err ->
-                Log.w(TAG, "Backup import failed", err)
+                AppLogger.e(TAG, "Backup import failed", err)
                 postMessage(
                     if (err is SQLiteFullException) {
                         "Almacenamiento insuficiente para restaurar la copia."

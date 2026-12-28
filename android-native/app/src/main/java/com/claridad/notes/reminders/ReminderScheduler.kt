@@ -5,8 +5,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.util.Log
 import com.claridad.notes.data.local.NoteEntity
+import com.claridad.notes.diag.AppLogger
 
 object ReminderScheduler {
     private const val TAG = "ClaridadScheduler"
@@ -41,12 +41,14 @@ object ReminderScheduler {
         if (canExact) {
             try {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
+                AppLogger.i(TAG, "Scheduled EXACT alarm id=${note.id} dueMs=$dueMs repeat=${note.reminderRepeat}")
                 return
             } catch (err: SecurityException) {
-                Log.w(TAG, "Exact alarm denied, falling back to inexact alarm", err)
+                AppLogger.w(TAG, "Exact alarm denied id=${note.id}, falling back to inexact alarm", err)
             }
         }
         alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
+        AppLogger.i(TAG, "Scheduled INEXACT alarm id=${note.id} dueMs=$dueMs repeat=${note.reminderRepeat} canExact=$canExact")
     }
 
     fun cancel(context: Context, noteId: String) {
@@ -61,6 +63,7 @@ object ReminderScheduler {
         if (pendingIntent != null) {
             alarmManager.cancel(pendingIntent)
             pendingIntent.cancel()
+            AppLogger.d(TAG, "Cancelled alarm id=$noteId")
         }
     }
 }

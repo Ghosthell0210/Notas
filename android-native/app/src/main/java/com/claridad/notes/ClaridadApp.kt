@@ -4,10 +4,10 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
-import android.util.Log
 import com.claridad.notes.data.local.AppDatabase
 import com.claridad.notes.data.local.Converters
 import com.claridad.notes.data.repository.NotesRepository
+import com.claridad.notes.diag.AppLogger
 
 class ClaridadApp : Application() {
     lateinit var repository: NotesRepository
@@ -15,12 +15,14 @@ class ClaridadApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.init(this)
         Converters.onDecodeError = { field, err ->
-            Log.w("ClaridadDB", "Failed decoding Room JSON field=$field", err)
+            AppLogger.w("DB", "Failed decoding Room JSON field=$field", err)
         }
         createReminderChannel()
         val db = AppDatabase.getInstance(this)
         repository = NotesRepository(this, db.noteDao())
+        AppLogger.i("App", "ClaridadApp initialized")
     }
 
     private fun createReminderChannel() {

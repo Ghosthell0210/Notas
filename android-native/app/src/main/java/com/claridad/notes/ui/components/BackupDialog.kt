@@ -8,10 +8,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -24,10 +28,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.claridad.notes.diag.LogStats
 import com.claridad.notes.ui.theme.ClaridadColors
 
 @Composable
@@ -41,16 +47,27 @@ fun BackupDialog(
     biometricEnabled: Boolean,
     onToggleBiometric: (Boolean) -> Unit,
     geminiConfigured: Boolean,
+    logStats: LogStats,
+    recentLogLines: List<String>,
+    onShareLog: () -> Unit,
+    onSaveLog: () -> Unit,
+    onCopyLog: () -> Unit,
+    onClearLog: () -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: (replaceAll: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     var replaceAll by remember { mutableStateOf(false) }
+    var showLogPreview by remember { mutableStateOf(false) }
+    val sizeKb = (logStats.fileBytes / 1024.0)
+    val sizeLabel = if (sizeKb < 1.0) "${logStats.fileBytes} B" else String.format("%.1f KB", sizeKb)
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 640.dp)
+                .verticalScroll(rememberScrollState())
                 .background(ClaridadColors.Surface, RoundedCornerShape(16.dp))
                 .border(1.dp, ClaridadColors.Line, RoundedCornerShape(16.dp))
                 .padding(18.dp),
@@ -167,6 +184,96 @@ fun BackupDialog(
                     color = ClaridadColors.Ink,
                     fontSize = 13.sp
                 )
+            }
+
+            HorizontalDivider(color = ClaridadColors.Line)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ClaridadColors.SurfaceElevated, RoundedCornerShape(10.dp))
+                    .border(1.dp, ClaridadColors.Line, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Registro de diagnóstico (Log)",
+                        color = ClaridadColors.Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(onClick = { showLogPreview = !showLogPreview }) {
+                        Text(
+                            if (showLogPreview) "Ocultar" else "Ver últimos",
+                            color = ClaridadColors.Accent,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Text(
+                    "Tamaño: $sizeLabel · Líneas: ${logStats.totalLines} · Avisos: ${logStats.warnCount} · Errores: ${logStats.errorCount} · Crashes: ${logStats.fatalCount}",
+                    color = if (logStats.errorCount + logStats.fatalCount > 0) ClaridadColors.Warn else ClaridadColors.InkMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+                Text(
+                    "Guarda fallos y eventos técnicos sin incluir claves ni el texto completo de tus notas.",
+                    color = ClaridadColors.InkMuted,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp
+                )
+
+                if (showLogPreview) {
+                    val previewText = if (recentLogLines.isEmpty()) "(Sin entradas aún)"
+                    else recentLogLines.joinToString("\n")
+                    Text(
+                        text = previewText,
+                        color = ClaridadColors.InkSecondary,
+                        fontSize = 9.sp,
+                        lineHeight = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ClaridadColors.Canvas, RoundedCornerShape(8.dp))
+                            .border(1.dp, ClaridadColors.Line, RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onShareLog,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = ClaridadColors.Accent)
+                    ) {
+                        Text("Compartir log", color = Color.White, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onSaveLog,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Guardar .txt", color = ClaridadColors.Ink, fontSize = 12.sp)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = onCopyLog) {
+                        Text("Copiar log", color = ClaridadColors.InkSecondary, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onClearLog) {
+                        Text("Limpiar log", color = ClaridadColors.Danger, fontSize = 12.sp)
+                    }
+                }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

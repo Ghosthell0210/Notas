@@ -3,8 +3,8 @@ package com.claridad.notes.reminders
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import com.claridad.notes.data.local.AppDatabase
+import com.claridad.notes.diag.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,9 +17,11 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
+                AppLogger.init(context)
                 val dao = AppDatabase.getInstance(context).noteDao()
                 val nowMs = System.currentTimeMillis()
                 val pending = dao.getPendingReminders()
+                AppLogger.i(TAG, "Rescheduling ${pending.size} pending reminders on $action")
                 for (note in pending) {
                     val reconciled = ReminderEngine.onBootReschedule(note, nowMs)
                     if (reconciled != note) {
@@ -28,7 +30,7 @@ class BootReceiver : BroadcastReceiver() {
                     ReminderScheduler.schedule(context, reconciled)
                 }
             } catch (err: Exception) {
-                Log.w(TAG, "Failed rescheduling reminders on $action", err)
+                AppLogger.e(TAG, "Failed rescheduling reminders on $action", err)
             } finally {
                 pendingResult.finish()
             }

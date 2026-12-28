@@ -1,6 +1,7 @@
 import {
   Archive,
   Bell,
+  Calendar,
   FileText,
   Folder,
   LogIn,
@@ -139,6 +140,20 @@ export function Sidebar({
                 }`}
               >
                 {counts.remindersPending}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onSelectView('calendar');
+                onCloseMobile();
+              }}
+              className={navItemClass(activeView === 'calendar')}
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <Calendar className="w-4 h-4 shrink-0 opacity-80" />
+                <span>Google Calendar</span>
               </span>
             </button>
 

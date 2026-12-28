@@ -6,11 +6,11 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import android.widget.RemoteViews
 import com.claridad.notes.MainActivity
 import com.claridad.notes.R
 import com.claridad.notes.data.local.AppDatabase
+import com.claridad.notes.diag.AppLogger
 import com.claridad.notes.ui.components.formatReminderSmart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +28,7 @@ class ClaridadWidgetProvider : AppWidgetProvider() {
             try {
                 updateWidgets(context, appWidgetManager, appWidgetIds)
             } catch (err: Exception) {
-                Log.w(TAG, "Widget update failed", err)
+                AppLogger.e(TAG, "Widget update failed", err)
             } finally {
                 pendingResult.finish()
             }
@@ -50,7 +50,7 @@ class ClaridadWidgetProvider : AppWidgetProvider() {
                 try {
                     updateWidgets(appCtx, manager, ids)
                 } catch (err: Exception) {
-                    Log.w(TAG, "Widget refresh failed", err)
+                    AppLogger.e(TAG, "Widget refresh failed", err)
                 }
             }
         }

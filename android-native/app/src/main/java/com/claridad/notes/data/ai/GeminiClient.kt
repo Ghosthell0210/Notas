@@ -7,6 +7,7 @@ import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.QuickActionResponse
 import com.claridad.notes.data.model.QuickAiAction
 import com.claridad.notes.data.model.SemanticSearchMatch
+import com.claridad.notes.diag.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -33,11 +34,13 @@ class GeminiClient {
     fun isConfigured(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
 
     private suspend fun callInteractions(
+        op: String,
         systemInstruction: String,
         input: String,
         responseSchema: JsonObject? = null
     ): String = withContext(Dispatchers.IO) {
         if (!isConfigured()) {
+            AppLogger.w("Gemini", "op=$op aborted: GEMINI_API_KEY missing")
             throw IllegalStateException(
                 "Falta GEMINI_API_KEY en BuildConfig. Añade el Secret GEMINI_API_KEY en GitHub Actions y vuelve a compilar el APK."
             )
@@ -58,25 +61,38 @@ class GeminiClient {
             }
         }
 
+        val requestBodyStr = bodyObj.toString()
+        val startMs = System.currentTimeMillis()
+        AppLogger.i("Gemini", "op=$op start model=${BuildConfig.GEMINI_MODEL} inputChars=${input.length} reqBytes=${requestBodyStr.length}")
+
         val request = Request.Builder()
             .url("https://generativelanguage.googleapis.com/v1beta/interactions")
             .addHeader("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
             .addHeader("Content-Type", "application/json")
-            .post(bodyObj.toString().toRequestBody(mediaType))
+            .post(requestBodyStr.toRequestBody(mediaType))
             .build()
 
         try {
             client.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
+                val elapsedMs = System.currentTimeMillis() - startMs
                 if (!response.isSuccessful) {
+                    AppLogger.e("Gemini", "op=$op http=${response.code} elapsedMs=$elapsedMs bodyChars=${raw.length} snippet=${raw.take(240)}")
                     throw IllegalStateException(GeminiResponseParser.mapHttpError(response.code))
                 }
-                GeminiResponseParser.extractInteractionText(raw)
-                    ?: throw IllegalStateException("Gemini devolvió una respuesta vacía. Inténtalo de nuevo.")
+                val text = GeminiResponseParser.extractInteractionText(raw)
+                if (text == null) {
+                    AppLogger.e("Gemini", "op=$op http=${response.code} elapsedMs=$elapsedMs empty/unparsed text rawChars=${raw.length} snippet=${raw.take(240)}")
+                    throw IllegalStateException("Gemini devolvió una respuesta vacía. Inténtalo de nuevo.")
+                }
+                AppLogger.i("Gemini", "op=$op ok http=${response.code} elapsedMs=$elapsedMs textChars=${text.length}")
+                text
             }
         } catch (err: IllegalStateException) {
             throw err
         } catch (err: Exception) {
+            val elapsedMs = System.currentTimeMillis() - startMs
+            AppLogger.e("Gemini", "op=$op networkError elapsedMs=$elapsedMs type=${err.javaClass.simpleName}", err)
             throw IllegalStateException(GeminiResponseParser.mapNetworkError(err), err)
         }
     }
@@ -160,6 +176,7 @@ class GeminiClient {
         }
 
         val raw = callInteractions(
+            op = "analyzeNote",
             systemInstruction = systemInstruction,
             input = "Título actual: ${title.ifBlank { "(sin título)" }}\n\nContenido:\n$content",
             responseSchema = schema
@@ -209,6 +226,7 @@ class GeminiClient {
             })
         }
         val raw = callInteractions(
+            op = "quickAction:${action.name}",
             systemInstruction = "Eres el asistente de edición de Claridad Notes. Responde en español. $task",
             input = "Título: ${title.ifBlank { "(sin título)" }}\n\nContenido:\n$content",
             responseSchema = schema
@@ -249,6 +267,7 @@ class GeminiClient {
             put("required", buildJsonArray { add(JsonPrimitive("matches")) })
         }
         val raw = callInteractions(
+            op = "semanticSearch",
             systemInstruction = "Eres el buscador semántico de Claridad Notes. Devuelve los IDs de las notas relevantes ordenados por relevancia con una razón breve en español.",
             input = "Consulta: \"$cleanQuery\"\n\nNotas:\n$catalog",
             responseSchema = schema
@@ -276,6 +295,6 @@ class GeminiClient {
         """.trimIndent()
 
         val input = "NOTAS:\n$context\n\n${if (histText.isNotBlank()) "HISTORIAL:\n$histText\n\n" else ""}PREGUNTA:\n$message"
-        return callInteractions(systemInstruction, input, null)
+        return callInteractions("chatWithNotes", systemInstruction, input, null)
     }
 }

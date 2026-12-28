@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { type User } from 'firebase/auth';
 import { Bell, CheckCircle2, Info, X } from 'lucide-react';
 import type {
   AiAnalysisResult,
@@ -9,7 +9,18 @@ import type {
   SemanticSearchMatch,
   SidebarView,
 } from './types';
-import { auth, signInWithGoogle, signOutAccount } from './lib/firebase';
+import {
+  clearAccessToken,
+  googleSignIn,
+  initAuth,
+  signOutAccount,
+} from './lib/firebase';
+import {
+  CalendarApiError,
+  createCalendarEvent,
+  noteToCalendarEventInput,
+  type CalendarEvent,
+} from './lib/googleCalendar';
 import {
   deleteCloudNote,
   loadLocalNotes,
@@ -40,6 +51,10 @@ import { AiPreviewModal, type AiPreviewSelection } from './components/AiPreviewM
 import { RemindersView } from './components/RemindersView';
 import { AiChatDrawer } from './components/AiChatDrawer';
 import { MigrationModal } from './components/MigrationModal';
+import {
+  CalendarView,
+  ConfirmSendReminderModal,
+} from './components/CalendarPanel';
 
 interface ToastMessage {
   id: string;
@@ -49,8 +64,11 @@ interface ToastMessage {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
+  const [calendarToken, setCalendarToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
+  const [calendarNoteToSend, setCalendarNoteToSend] = useState<Note | null>(null);
+  const [calendarSending, setCalendarSending] = useState(false);
 
   const [notes, setNotes] = useState<Note[]>(() => loadLocalNotes());
   const [selectedId, setSelectedId] = useState<string | null>(() => {
@@ -99,10 +117,11 @@ export default function App() {
     }, 4500);
   }, []);
 
-  // Auth listener
+  // Auth listener (keeps Google Calendar access token strictly in memory)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
+    const unsub = initAuth((currentUser, accessToken) => {
       setUser(currentUser);
+      setCalendarToken(accessToken);
       setAuthReady(true);
     });
     return unsub;
@@ -360,7 +379,11 @@ export default function App() {
 
       setNotes((prev) => [newNote, ...prev]);
       setSelectedId(newNote.id);
-      if (activeView === 'reminders' || activeView === 'archived') {
+      if (
+        activeView === 'reminders' ||
+        activeView === 'archived' ||
+        activeView === 'calendar'
+      ) {
         setActiveView('all');
         setActiveCategory(null);
       }
@@ -578,8 +601,10 @@ export default function App() {
   const handleSignIn = async () => {
     setAuthLoading(true);
     try {
-      await signInWithGoogle();
-      notify('Sesión iniciada con Google.', 'ok');
+      const result = await googleSignIn();
+      setUser(result.user);
+      setCalendarToken(result.accessToken);
+      notify('Sesión iniciada con Google y Google Calendar.', 'ok');
     } catch (err) {
       notify(
         err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.',
@@ -590,9 +615,64 @@ export default function App() {
     }
   };
 
+  const handleTokenExpired = useCallback(() => {
+    clearAccessToken();
+    setCalendarToken(null);
+  }, []);
+
+  const handleCreateNoteFromEvent = useCallback(
+    (ev: CalendarEvent) => {
+      const startRaw = ev.start?.dateTime || ev.start?.date;
+      const parsedStart = startRaw ? new Date(startRaw) : null;
+      const validDue =
+        parsedStart && !Number.isNaN(parsedStart.getTime())
+          ? parsedStart.toISOString()
+          : null;
+      const contentParts: string[] = [];
+      if (ev.description?.trim()) contentParts.push(ev.description.trim());
+      if (ev.location?.trim()) contentParts.push(`Ubicación: ${ev.location.trim()}`);
+      handleCreateNote({
+        title: ev.summary?.trim() || 'Evento de Calendar',
+        content: contentParts.join('\n\n'),
+        category: 'Agenda',
+        reminder: validDue
+          ? { dueAt: validDue, completed: false, notified: false, repeat: 'none' }
+          : null,
+      });
+      notify('Nota creada desde el evento de Calendar.', 'ok');
+    },
+    [handleCreateNote, notify]
+  );
+
+  const handleConfirmSendNoteToCalendar = async () => {
+    if (!calendarNoteToSend || !calendarToken) return;
+    const input = noteToCalendarEventInput(calendarNoteToSend);
+    if (!input) {
+      setCalendarNoteToSend(null);
+      return;
+    }
+    setCalendarSending(true);
+    try {
+      await createCalendarEvent(calendarToken, input, 'primary');
+      setCalendarNoteToSend(null);
+      notify('Recordatorio añadido a Google Calendar.', 'ok');
+    } catch (err) {
+      if (err instanceof CalendarApiError && err.status === 401) {
+        handleTokenExpired();
+      }
+      notify(
+        err instanceof Error ? err.message : 'No se pudo añadir el evento a Google Calendar.',
+        'error'
+      );
+    } finally {
+      setCalendarSending(false);
+    }
+  };
+
   const handleSignOut = async () => {
     try {
       await signOutAccount();
+      setCalendarToken(null);
       notify('Sesión cerrada. Volviste al modo local.', 'info');
     } catch (err) {
       console.error(err);
@@ -676,6 +756,17 @@ export default function App() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           notificationPermission={notificationPermission}
           onRequestNotifications={() => void handleRequestNotifications()}
+          onSendToCalendar={(note) => setCalendarNoteToSend(note)}
+        />
+      ) : activeView === 'calendar' ? (
+        <CalendarView
+          accessToken={calendarToken}
+          authLoading={authLoading}
+          onConnectGoogle={() => void handleSignIn()}
+          onTokenExpired={handleTokenExpired}
+          onCreateNoteFromEvent={handleCreateNoteFromEvent}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onNotify={notify}
         />
       ) : (
         <div className="flex-1 flex min-w-0 h-full">
@@ -767,6 +858,18 @@ export default function App() {
           migrating={migrating}
           onImport={() => void handleImportLocal()}
           onSkip={handleSkipMigration}
+        />
+      )}
+
+      {calendarNoteToSend && (
+        <ConfirmSendReminderModal
+          note={calendarNoteToSend}
+          hasToken={Boolean(calendarToken)}
+          authLoading={authLoading}
+          submitting={calendarSending}
+          onConnectGoogle={() => void handleSignIn()}
+          onConfirm={() => void handleConfirmSendNoteToCalendar()}
+          onCancel={() => setCalendarNoteToSend(null)}
         />
       )}
 
