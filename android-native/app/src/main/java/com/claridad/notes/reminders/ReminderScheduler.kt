@@ -5,12 +5,15 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import com.claridad.notes.data.local.NoteEntity
 
 object ReminderScheduler {
+    private const val TAG = "ClaridadScheduler"
     const val EXTRA_NOTE_ID = "extra_note_id"
     const val EXTRA_NOTE_TITLE = "extra_note_title"
     const val EXTRA_NOTE_BODY = "extra_note_body"
+    const val EXTRA_OCCURRENCE_MS = "extra_occurrence_ms"
 
     fun schedule(context: Context, note: NoteEntity) {
         val dueMs = note.reminderDueAtMs
@@ -24,6 +27,7 @@ object ReminderScheduler {
             putExtra(EXTRA_NOTE_ID, note.id)
             putExtra(EXTRA_NOTE_TITLE, note.title.ifBlank { "Recordatorio" })
             putExtra(EXTRA_NOTE_BODY, note.summary.ifBlank { note.content.take(120) })
+            putExtra(EXTRA_OCCURRENCE_MS, dueMs)
         }
 
         val pendingIntent = PendingIntent.getBroadcast(
@@ -33,11 +37,16 @@ object ReminderScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
-        } else {
-            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+        if (canExact) {
+            try {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
+                return
+            } catch (err: SecurityException) {
+                Log.w(TAG, "Exact alarm denied, falling back to inexact alarm", err)
+            }
         }
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueMs, pendingIntent)
     }
 
     fun cancel(context: Context, noteId: String) {

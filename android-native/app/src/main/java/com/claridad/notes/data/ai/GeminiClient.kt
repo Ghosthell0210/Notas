@@ -7,17 +7,12 @@ import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.QuickActionResponse
 import com.claridad.notes.data.model.QuickAiAction
 import com.claridad.notes.data.model.SemanticSearchMatch
-import com.claridad.notes.data.model.SemanticSearchResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -28,7 +23,6 @@ import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
 class GeminiClient {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val mediaType = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -76,40 +70,9 @@ class GeminiClient {
             if (!response.isSuccessful) {
                 throw IllegalStateException("Error Gemini (${response.code}): ${raw.take(260)}")
             }
-            val parsed = json.parseToJsonElement(raw).jsonObject
-            parsed["output_text"]?.jsonPrimitive?.contentOrNull
-                ?: extractTrailingText(parsed)
+            GeminiResponseParser.extractInteractionText(raw)
                 ?: throw IllegalStateException("Respuesta vacía de Gemini.")
         }
-    }
-
-    private fun extractTrailingText(root: JsonObject): String? {
-        val steps = root["steps"]?.jsonArray ?: return null
-        for (step in steps.reversed()) {
-            val obj = step.jsonObject
-            if (obj["type"]?.jsonPrimitive?.contentOrNull == "model_output") {
-                val content = obj["content"]?.jsonArray ?: continue
-                val text = content.mapNotNull {
-                    val c = it.jsonObject
-                    if (c["type"]?.jsonPrimitive?.contentOrNull == "text") {
-                        c["text"]?.jsonPrimitive?.contentOrNull
-                    } else null
-                }.joinToString("")
-                if (text.isNotBlank()) return text
-            }
-        }
-        return null
-    }
-
-    private fun cleanJson(raw: String): String {
-        val trimmed = raw.trim()
-        return if (trimmed.startsWith("```")) {
-            trimmed.removePrefix("```json")
-                .removePrefix("```JSON")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
-        } else trimmed
     }
 
     suspend fun analyzeNote(
@@ -160,8 +123,8 @@ class GeminiClient {
                             put("after", buildJsonObject { put("type", "string") })
                         })
                         put("required", buildJsonArray {
-                            add(kotlinx.serialization.json.JsonPrimitive("before"))
-                            add(kotlinx.serialization.json.JsonPrimitive("after"))
+                            add(JsonPrimitive("before"))
+                            add(JsonPrimitive("after"))
                         })
                     })
                 })
@@ -173,9 +136,9 @@ class GeminiClient {
                         put("reason", buildJsonObject { put("type", "string") })
                     })
                     put("required", buildJsonArray {
-                        add(kotlinx.serialization.json.JsonPrimitive("hasReminder"))
-                        add(kotlinx.serialization.json.JsonPrimitive("dueAt"))
-                        add(kotlinx.serialization.json.JsonPrimitive("reason"))
+                        add(JsonPrimitive("hasReminder"))
+                        add(JsonPrimitive("dueAt"))
+                        add(JsonPrimitive("reason"))
                     })
                 })
             })
@@ -183,7 +146,7 @@ class GeminiClient {
                 listOf(
                     "suggestedTitle", "formattedContent", "category", "tags",
                     "summary", "tasks", "ideas", "spellingFixes", "detectedReminder"
-                ).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                ).forEach { add(JsonPrimitive(it)) }
             })
         }
 
@@ -192,7 +155,7 @@ class GeminiClient {
             input = "Título actual: ${title.ifBlank { "(sin título)" }}\n\nContenido:\n$content",
             responseSchema = schema
         )
-        return json.decodeFromString(cleanJson(raw))
+        return GeminiResponseParser.parseAnalysisResult(raw)
     }
 
     suspend fun quickAction(
@@ -233,7 +196,7 @@ class GeminiClient {
             })
             put("required", buildJsonArray {
                 listOf("formattedContent", "summary", "ideas", "tasks", "spellingFixes")
-                    .forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    .forEach { add(JsonPrimitive(it)) }
             })
         }
         val raw = callInteractions(
@@ -241,15 +204,19 @@ class GeminiClient {
             input = "Título: ${title.ifBlank { "(sin título)" }}\n\nContenido:\n$content",
             responseSchema = schema
         )
-        return json.decodeFromString(cleanJson(raw))
+        return GeminiResponseParser.parseQuickActionResponse(raw)
     }
 
     suspend fun semanticSearch(
         query: String,
         notes: List<NoteEntity>
     ): List<SemanticSearchMatch> {
-        if (notes.isEmpty()) return emptyList()
-        val catalog = notes.take(80).joinToString("\n---\n") { n ->
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty() || notes.isEmpty()) return emptyList()
+        val activeNotes = notes.filter { !it.archived }
+        if (activeNotes.isEmpty()) return emptyList()
+
+        val catalog = activeNotes.take(80).joinToString("\n---\n") { n ->
             "[ID:${n.id}] Título: ${n.title} | Categoría: ${n.category} | Etiquetas: ${n.tags.joinToString(", ")} | Contenido: ${n.content.take(500)}"
         }
         val schema = buildJsonObject {
@@ -264,22 +231,21 @@ class GeminiClient {
                             put("reason", buildJsonObject { put("type", "string") })
                         })
                         put("required", buildJsonArray {
-                            add(kotlinx.serialization.json.JsonPrimitive("noteId"))
-                            add(kotlinx.serialization.json.JsonPrimitive("reason"))
+                            add(JsonPrimitive("noteId"))
+                            add(JsonPrimitive("reason"))
                         })
                     })
                 })
             })
-            put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("matches")) })
+            put("required", buildJsonArray { add(JsonPrimitive("matches")) })
         }
         val raw = callInteractions(
             systemInstruction = "Eres el buscador semántico de Claridad Notes. Devuelve los IDs de las notas relevantes ordenados por relevancia con una razón breve en español.",
-            input = "Consulta: \"$query\"\n\nNotas:\n$catalog",
+            input = "Consulta: \"$cleanQuery\"\n\nNotas:\n$catalog",
             responseSchema = schema
         )
-        val parsed = json.decodeFromString<SemanticSearchResponse>(cleanJson(raw))
-        val validIds = notes.map { it.id }.toSet()
-        return parsed.matches.filter { it.noteId in validIds }
+        val validIds = activeNotes.map { it.id }.toSet()
+        return GeminiResponseParser.parseSemanticSearchMatches(raw, validIds)
     }
 
     suspend fun chatWithNotes(
@@ -287,29 +253,17 @@ class GeminiClient {
         history: List<ChatMessage>,
         notes: List<NoteEntity>
     ): String {
-        val context = if (notes.isEmpty()) {
-            "(No hay notas guardadas todavía.)"
-        } else {
-            notes.filter { !it.archived }.take(60).joinToString("\n\n---\n\n") { n ->
-                val tasksText = if (n.tasks.isNotEmpty()) {
-                    "\nTareas: " + n.tasks.joinToString(" | ") { "${if (it.done) "[x]" else "[ ]"} ${it.text}" }
-                } else ""
-                val remText = n.reminderDueAtMs?.let {
-                    "\nRecordatorio epochMs=$it (${if (n.reminderCompleted) "completado" else "pendiente"})"
-                } ?: ""
-                "[ID:${n.id}] \"${n.title}\" (${n.category})\n${n.content.take(750)}$tasksText$remText"
-            }
-        }
-
+        val context = GeminiResponseParser.buildChatNotesContext(notes)
         val histText = history.takeLast(8).joinToString("\n") {
             "${if (it.isUser) "Usuario" else "Asistente"}: ${it.text}"
         }
 
         val systemInstruction = """
             Eres Claridad IA, el asistente personal integrado en las notas y recordatorios del usuario.
-            Fecha actual: ${Instant.now()}.
+            Fecha actual: ${Instant.now()} (zona horaria: ${ZoneId.systemDefault().id}).
             Responde siempre en español con claridad y concisión.
-            Cuando menciones una nota específica, cita su título entre comillas sin inventar datos que no estén en las notas.
+            Cuando menciones o te bases en una nota específica, cita su ID usando exactamente el formato [[nota:ID]] (por ejemplo: [[nota:welcome-android]]) para que la app muestre un enlace clicable.
+            No inventes datos que no estén en las notas del usuario.
         """.trimIndent()
 
         val input = "NOTAS:\n$context\n\n${if (histText.isNotBlank()) "HISTORIAL:\n$histText\n\n" else ""}PREGUNTA:\n$message"

@@ -1,10 +1,12 @@
 # Claridad Notes — APK Nativo de Android (Kotlin + Jetpack Compose)
 
 Proyecto **100% nativo** (sin WebView ni Capacitor) con:
-- **Base de datos local Room (SQLite)** offline-first.
+- **Base de datos local Room (SQLite)** offline-first con migración segura (`v1 → v2`) que conserva tus notas al actualizar la app.
+- **Copias de seguridad JSON**: exporta e importa todas tus notas (fusión por fecha más reciente o restauración completa) usando el selector nativo de archivos de Android.
 - **Gemini IA directa** (`gemini-helium` vía Interactions REST API) usando `BuildConfig.GEMINI_API_KEY`.
 - **Vista previa obligatoria** antes de aplicar mejoras de ortografía, estructura, título, categoría, etiquetas, resumen, tareas, ideas o recordatorios detectados.
-- **Recordatorios nativos reales** con `AlarmManager`, notificaciones con acciones rápidas (*Completar* / *+1 hora*) y reprogramación tras reinicio (`BootReceiver`).
+- **Recordatorios nativos repetitivos** (`Diario`, `Semanal`, `Mensual`) con `AlarmManager`: al sonar programan la siguiente fecha, soportan *Completar* sin saltar turnos, *+1 hora* / *Mañana* conservando el horario original y reprogramación tras reinicio, actualización de la app o cambio de hora/zona horaria (`BootReceiver`).
+- **Pantallas separadas** en `ui/screens/` y **pruebas unitarias JUnit 4** (`ReminderEngineTest`, `BackupManagerTest`).
 
 ## Compilar el APK en GitHub Actions
 
@@ -13,7 +15,7 @@ Proyecto **100% nativo** (sin WebView ni Capacitor) con:
 3. Crea un *secret* llamado `GEMINI_API_KEY` con tu clave de Gemini API.
    - *(Nunca escribas tu clave en el código fuente ni la subas a Git).*
 4. Ve a la pestaña **Actions**, selecciona **Compilar APK Nativo (Claridad Notes)** y pulsa **Run workflow** (también se ejecuta automáticamente al hacer *push* en `android-native/`).
-5. Cuando termine, descarga el artefacto **`claridad-notes-native-apk`** (`claridad-notes-debug.apk`) e instálalo en tu teléfono Android.
+5. El workflow ejecuta `:app:testDebugUnitTest :app:assembleDebug`. Cuando termine, descarga el artefacto **`claridad-notes-native-apk`** (`claridad-notes-debug.apk`) e instálalo en tu teléfono Android.
 
 ## Nota de seguridad para APK privado
 

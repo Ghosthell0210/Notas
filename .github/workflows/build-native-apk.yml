@@ -25,7 +25,7 @@ jobs:
       - name: Configurar Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Configurar Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
@@ -40,7 +40,7 @@ jobs:
             echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android-native/app/google-services.json
           fi
 
-      - name: Compilar APK Debug Nativo
+      - name: Ejecutar pruebas unitarias y compilar APK Debug Nativo
         working-directory: android-native
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -48,7 +48,18 @@ jobs:
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "::warning::Secret GEMINI_API_KEY no configurado. El APK se compilara sin clave de IA."
           fi
-          gradle :app:assembleDebug --stacktrace --no-daemon
+          gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Subir reportes de pruebas (si fallan)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claridad-notes-test-reports
+          path: |
+            android-native/app/build/reports/tests/testDebugUnitTest/
+            android-native/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Renombrar artefacto APK
         run: |

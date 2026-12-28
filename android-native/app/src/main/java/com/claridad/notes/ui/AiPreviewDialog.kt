@@ -29,14 +29,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.claridad.notes.ui.components.formatIsoReminderSmart
 import com.claridad.notes.ui.theme.ClaridadColors
 
 @Composable
 fun AiPreviewDialog(
     state: PreviewState,
+    originalTitle: String,
     originalContent: String,
     onDismiss: () -> Unit,
     onApply: (
@@ -56,6 +59,7 @@ fun AiPreviewDialog(
     var applyTasks by remember { mutableStateOf(true) }
     var applyIdeas by remember { mutableStateOf(true) }
     var applyReminder by remember { mutableStateOf(true) }
+    var showOriginalOnly by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -73,7 +77,7 @@ fun AiPreviewDialog(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "Elige qué mejoras quieres aplicar antes de guardar.",
+                "Revisa y elige qué cambios quieres aplicar antes de guardar.",
                 color = ClaridadColors.InkMuted,
                 fontSize = 12.sp
             )
@@ -88,9 +92,9 @@ fun AiPreviewDialog(
                         CircularProgressIndicator(color = ClaridadColors.Accent)
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            "Ordenando y corrigiendo tu nota...",
+                            "Ordenando estructura, corrigiendo ortografía y detectando tareas...",
                             color = ClaridadColors.InkMuted,
-                            fontSize = 13.sp
+                            fontSize = 12.sp
                         )
                     }
                 }
@@ -101,6 +105,17 @@ fun AiPreviewDialog(
                 }
                 state.result != null -> {
                     val res = state.result
+                    val hasReminder = res.detectedReminder.hasReminder && res.detectedReminder.dueAt.isNotBlank()
+                    val selectedCount = listOf(
+                        applyTitle && res.suggestedTitle.isNotBlank(),
+                        applyCategory && res.category.isNotBlank(),
+                        applyContent && res.formattedContent.isNotBlank(),
+                        applySummary && res.summary.isNotBlank(),
+                        applyTasks && res.tasks.isNotEmpty(),
+                        applyIdeas && res.ideas.isNotEmpty(),
+                        applyReminder && hasReminder
+                    ).count { it }
+
                     Column(
                         modifier = Modifier
                             .weight(1f, fill = false)
@@ -110,28 +125,78 @@ fun AiPreviewDialog(
                         PreviewCheckRow(
                             checked = applyTitle,
                             label = "Título sugerido",
-                            body = res.suggestedTitle,
+                            body = res.suggestedTitle.ifBlank { originalTitle },
+                            subHint = if (originalTitle.isNotBlank() && originalTitle != res.suggestedTitle) {
+                                "Antes: $originalTitle"
+                            } else null,
+                            strikeSubHint = true,
                             onToggle = { applyTitle = !applyTitle }
                         )
                         PreviewCheckRow(
                             checked = applyCategory,
                             label = "Categoría y etiquetas",
-                            body = "${res.category} · ${res.tags.joinToString(", ")}",
+                            body = res.category + if (res.tags.isNotEmpty()) "\n${res.tags.joinToString(" · ")}" else "",
                             onToggle = { applyCategory = !applyCategory }
                         )
-                        PreviewCheckRow(
-                            checked = applyContent,
-                            label = "Texto ordenado y corregido",
-                            body = res.formattedContent.ifBlank { originalContent },
-                            onToggle = { applyContent = !applyContent }
-                        )
-                        if (res.spellingFixes.isNotEmpty()) {
-                            Text(
-                                "Correcciones: " + res.spellingFixes.joinToString(" · ") { "${it.before} → ${it.after}" },
-                                color = ClaridadColors.Ok,
-                                fontSize = 11.sp
-                            )
+
+                        // Content diff section with Compare / Solo original toggle
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ClaridadColors.SurfaceElevated, RoundedCornerShape(10.dp))
+                                .border(1.dp, ClaridadColors.Line, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f).clickable { applyContent = !applyContent }
+                                ) {
+                                    Checkbox(checked = applyContent, onCheckedChange = { applyContent = it })
+                                    Text(
+                                        "Texto corregido",
+                                        color = ClaridadColors.Ink,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                TextButton(onClick = { showOriginalOnly = !showOriginalOnly }) {
+                                    Text(
+                                        if (showOriginalOnly) "Comparar" else "Solo original",
+                                        color = ClaridadColors.Accent,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                            if (showOriginalOnly) {
+                                Text(originalContent, color = ClaridadColors.InkSecondary, fontSize = 12.sp, lineHeight = 18.sp)
+                            } else {
+                                Text("Borrador original", color = ClaridadColors.InkMuted, fontSize = 10.sp)
+                                Text(originalContent, color = ClaridadColors.InkMuted, fontSize = 12.sp, lineHeight = 17.sp)
+                                Spacer(Modifier.height(4.dp))
+                                Text("Propuesta ordenada por IA", color = ClaridadColors.Ok, fontSize = 10.sp)
+                                Text(
+                                    res.formattedContent.ifBlank { originalContent },
+                                    color = ClaridadColors.Ink,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                            if (res.spellingFixes.isNotEmpty()) {
+                                Text(
+                                    "Correcciones (${res.spellingFixes.size}): " +
+                                        res.spellingFixes.take(8).joinToString(" · ") { "${it.before} → ${it.after}" },
+                                    color = ClaridadColors.Ok,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
+
                         if (res.summary.isNotBlank()) {
                             PreviewCheckRow(
                                 checked = applySummary,
@@ -143,41 +208,37 @@ fun AiPreviewDialog(
                         if (res.tasks.isNotEmpty()) {
                             PreviewCheckRow(
                                 checked = applyTasks,
-                                label = "Tareas (${res.tasks.size})",
-                                body = res.tasks.joinToString("\n") { "• $it" },
+                                label = "Tareas sugeridas (${res.tasks.size})",
+                                body = res.tasks.joinToString("\n") { "— $it" },
                                 onToggle = { applyTasks = !applyTasks }
                             )
                         }
                         if (res.ideas.isNotEmpty()) {
                             PreviewCheckRow(
                                 checked = applyIdeas,
-                                label = "Ideas (${res.ideas.size})",
+                                label = "Ideas relacionadas (${res.ideas.size})",
                                 body = res.ideas.joinToString("\n") { "· $it" },
                                 onToggle = { applyIdeas = !applyIdeas }
                             )
                         }
-                        if (res.detectedReminder.hasReminder && res.detectedReminder.dueAt.isNotBlank()) {
+                        if (hasReminder) {
                             PreviewCheckRow(
                                 checked = applyReminder,
                                 label = "Recordatorio detectado",
-                                body = "${res.detectedReminder.dueAt}\n${res.detectedReminder.reason}",
+                                body = formatIsoReminderSmart(res.detectedReminder.dueAt),
+                                subHint = res.detectedReminder.reason.takeIf { it.isNotBlank() },
+                                borderColor = ClaridadColors.Warn.copy(alpha = 0.5f),
                                 onToggle = { applyReminder = !applyReminder }
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Descartar", color = ClaridadColors.InkMuted, fontSize = 12.sp)
-                        }
-                        Button(
                             onClick = {
                                 onApply(
                                     applyTitle,
@@ -189,10 +250,25 @@ fun AiPreviewDialog(
                                     applyReminder
                                 )
                             },
+                            enabled = selectedCount > 0,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Elegidos ($selectedCount)", color = ClaridadColors.Ink, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { onApply(true, true, true, true, true, true, true) },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = ClaridadColors.Accent)
                         ) {
-                            Text("Aplicar", color = Color.White, fontSize = 12.sp)
+                            Text("Aplicar todo", color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text("Descartar cambios", color = ClaridadColors.InkMuted, fontSize = 12.sp)
                         }
                     }
                 }
@@ -206,13 +282,16 @@ private fun PreviewCheckRow(
     checked: Boolean,
     label: String,
     body: String,
+    subHint: String? = null,
+    strikeSubHint: Boolean = false,
+    borderColor: Color = ClaridadColors.Line,
     onToggle: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(ClaridadColors.SurfaceElevated, RoundedCornerShape(10.dp))
-            .border(1.dp, ClaridadColors.Line, RoundedCornerShape(10.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
             .clickable { onToggle() }
             .padding(10.dp),
         verticalAlignment = Alignment.Top
@@ -222,6 +301,15 @@ private fun PreviewCheckRow(
             Text(label, color = ClaridadColors.InkMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(3.dp))
             Text(body, color = ClaridadColors.Ink, fontSize = 13.sp, lineHeight = 18.sp)
+            if (!subHint.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    subHint,
+                    color = ClaridadColors.InkMuted,
+                    fontSize = 11.sp,
+                    textDecoration = if (strikeSubHint) TextDecoration.LineThrough else TextDecoration.None
+                )
+            }
         }
     }
 }

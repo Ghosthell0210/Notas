@@ -10,6 +10,8 @@ import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.NoteTask
 import com.claridad.notes.data.model.QuickAiAction
 import com.claridad.notes.data.model.SemanticSearchMatch
+import com.claridad.notes.reminders.ReminderEngine
+import com.claridad.notes.ui.components.stripNoteCitationTokens
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -69,6 +71,10 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         _statusMessage.value = null
     }
 
+    fun postMessage(msg: String) {
+        _statusMessage.value = msg
+    }
+
     fun openNote(note: NoteEntity) {
         _selectedNote.value = note
     }
@@ -85,12 +91,14 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createNewNote(withReminderInOneHour: Boolean = false) {
         val now = System.currentTimeMillis()
+        val due = if (withReminderInOneHour) now + ReminderEngine.ONE_HOUR_MS else null
         val note = NoteEntity(
             id = "note-${UUID.randomUUID().toString().replace("-", "").take(16)}",
             title = "",
             content = "",
             category = "General",
-            reminderDueAtMs = if (withReminderInOneHour) now + 3_600_000L else null,
+            reminderDueAtMs = due,
+            reminderAnchorAtMs = due,
             createdAtMs = now,
             updatedAtMs = now
         )
@@ -105,6 +113,24 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.save(updated) }
     }
 
+    fun setReminder(dueAtMs: Long, repeatRaw: String) {
+        updateDraft { ReminderEngine.setCustomReminder(it, dueAtMs, repeatRaw) }
+    }
+
+    fun setReminderRepeat(repeatRaw: String) {
+        updateDraft { current ->
+            val due = current.reminderDueAtMs ?: return@updateDraft current
+            current.copy(
+                reminderRepeat = repeatRaw,
+                reminderAnchorAtMs = current.reminderAnchorAtMs ?: due
+            )
+        }
+    }
+
+    fun clearReminder() {
+        updateDraft { ReminderEngine.clearReminder(it) }
+    }
+
     fun deleteNote(noteId: String) {
         viewModelScope.launch {
             repo.delete(noteId)
@@ -113,23 +139,46 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleArchive(note: NoteEntity) {
+        val updated = note.copy(archived = !note.archived, updatedAtMs = System.currentTimeMillis())
+        if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
+        viewModelScope.launch {
+            repo.save(updated)
+            _statusMessage.value = if (updated.archived) "Nota archivada" else "Nota restaurada"
+        }
+    }
+
     fun toggleReminderCompleted(note: NoteEntity) {
         viewModelScope.launch {
-            val updated = note.copy(reminderCompleted = !note.reminderCompleted)
+            val nowMs = System.currentTimeMillis()
+            val updated = if (note.reminderRepeat != "none") {
+                ReminderEngine.onComplete(note = note, nowMs = nowMs)
+            } else {
+                note.copy(reminderCompleted = !note.reminderCompleted, updatedAtMs = nowMs)
+            }
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
+            if (note.reminderRepeat != "none") {
+                _statusMessage.value = "Siguiente recordatorio programado"
+            }
         }
     }
 
     fun snoozeReminderOneHour(note: NoteEntity) {
         viewModelScope.launch {
-            val updated = note.copy(
-                reminderDueAtMs = System.currentTimeMillis() + 3_600_000L,
-                reminderCompleted = false
-            )
+            val updated = ReminderEngine.onSnoozeOneHour(note = note, nowMs = System.currentTimeMillis())
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
-            _statusMessage.value = "Recordatorio pospuesto 1 hora"
+            _statusMessage.value = "Recordatorio pospuesto 1 hora (horario original conservado)"
+        }
+    }
+
+    fun snoozeReminderTomorrow(note: NoteEntity) {
+        viewModelScope.launch {
+            val updated = ReminderEngine.onSnoozeTomorrow(note = note, nowMs = System.currentTimeMillis())
+            repo.save(updated)
+            if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
+            _statusMessage.value = "Recordatorio pospuesto a mañana 09:00"
         }
     }
 
@@ -169,9 +218,11 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         val result = _preview.value.result ?: return
         updateDraft { note ->
             val mergedTasks = if (applyTasks && result.tasks.isNotEmpty()) {
-                val existing = note.tasks.map { it.text.lowercase() }.toSet()
+                val existing = note.tasks.map { it.text.trim().lowercase() }.toSet()
                 val added = result.tasks
-                    .filter { it.lowercase() !in existing }
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it.lowercase() !in existing }
+                    .distinctBy { it.lowercase() }
                     .map { NoteTask(UUID.randomUUID().toString(), it, false) }
                 note.tasks + added
             } else note.tasks
@@ -180,7 +231,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { Instant.parse(result.detectedReminder.dueAt).toEpochMilli() }.getOrNull()
             } else null
 
-            note.copy(
+            val withContent = note.copy(
                 title = if (applyTitle && result.suggestedTitle.isNotBlank()) result.suggestedTitle else note.title,
                 originalContent = if (applyContent && note.originalContent == null) note.content else note.originalContent,
                 content = if (applyContent && result.formattedContent.isNotBlank()) result.formattedContent else note.content,
@@ -189,10 +240,14 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 summary = if (applySummary && result.summary.isNotBlank()) result.summary else note.summary,
                 tasks = mergedTasks.take(30),
                 ideas = if (applyIdeas && result.ideas.isNotEmpty()) result.ideas.take(8) else note.ideas,
-                reminderDueAtMs = detectedMs ?: note.reminderDueAtMs,
-                reminderCompleted = if (detectedMs != null) false else note.reminderCompleted,
                 aiEnhanced = true
             )
+
+            if (detectedMs != null) {
+                ReminderEngine.setCustomReminder(withContent, detectedMs, withContent.reminderRepeat)
+            } else {
+                withContent
+            }
         }
         _preview.value = PreviewState()
         _statusMessage.value = "Cambios de IA aplicados"
@@ -222,8 +277,11 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                             aiEnhanced = true
                         )
                         QuickAiAction.EXTRACT_TASKS -> {
-                            val existing = current.tasks.map { it.text.lowercase() }.toSet()
-                            val added = res.tasks.filter { it.lowercase() !in existing }
+                            val existing = current.tasks.map { it.text.trim().lowercase() }.toSet()
+                            val added = res.tasks
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() && it.lowercase() !in existing }
+                                .distinctBy { it.lowercase() }
                                 .map { NoteTask(UUID.randomUUID().toString(), it, false) }
                             current.copy(tasks = (current.tasks + added).take(30), aiEnhanced = true)
                         }
@@ -245,6 +303,9 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 repo.gemini.semanticSearch(query, notes.value.filter { !it.archived })
             }.onSuccess { matches ->
                 _semanticMatches.value = matches
+                if (matches.isEmpty()) {
+                    _statusMessage.value = "No se encontraron notas relacionadas."
+                }
             }.onFailure { err ->
                 _statusMessage.value = err.message ?: "Error en búsqueda IA"
             }
@@ -278,12 +339,17 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearChat() {
+        _chatMessages.value = emptyList()
+    }
+
     fun saveTextAsNote(text: String) {
+        val clean = stripNoteCitationTokens(text)
         val now = System.currentTimeMillis()
         val note = NoteEntity(
             id = "note-${UUID.randomUUID().toString().replace("-", "").take(16)}",
             title = "Nota desde Chat IA",
-            content = text,
+            content = clean,
             category = "Ideas",
             aiEnhanced = true,
             createdAtMs = now,
@@ -291,5 +357,24 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         )
         _selectedNote.value = note
         viewModelScope.launch { repo.save(note) }
+    }
+
+    suspend fun buildBackupJson(): String = repo.exportBackupJson()
+
+    fun importBackupJson(rawJson: String, replaceAll: Boolean) {
+        viewModelScope.launch {
+            runCatching {
+                repo.importBackupJson(rawJson, replaceAll)
+            }.onSuccess { summary ->
+                _selectedNote.value = null
+                _statusMessage.value = if (replaceAll) {
+                    "Copia restaurada: ${summary.importedOrUpdated} notas."
+                } else {
+                    "Copia importada: ${summary.importedOrUpdated} nuevas/actualizadas, ${summary.keptExisting} conservadas."
+                }
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "No se pudo importar la copia de seguridad."
+            }
+        }
     }
 }

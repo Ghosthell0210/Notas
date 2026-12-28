@@ -5,12 +5,16 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface NoteDao {
     @Query("SELECT * FROM notes ORDER BY pinned DESC, updatedAtMs DESC")
     fun observeAll(): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes ORDER BY pinned DESC, updatedAtMs DESC")
+    suspend fun getAllOnce(): List<NoteEntity>
 
     @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): NoteEntity?
@@ -24,9 +28,23 @@ interface NoteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(note: NoteEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(notes: List<NoteEntity>)
+
     @Delete
     suspend fun delete(note: NoteEntity)
 
     @Query("DELETE FROM notes WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM notes")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(notes: List<NoteEntity>) {
+        deleteAll()
+        if (notes.isNotEmpty()) {
+            upsertAll(notes)
+        }
+    }
 }

@@ -2,9 +2,13 @@ package com.claridad.notes.data.repository
 
 import android.content.Context
 import com.claridad.notes.data.ai.GeminiClient
+import com.claridad.notes.data.backup.BackupManager
+import com.claridad.notes.data.backup.ImportSummary
 import com.claridad.notes.data.local.NoteDao
 import com.claridad.notes.data.local.NoteEntity
 import com.claridad.notes.data.model.NoteTask
+import com.claridad.notes.data.model.RepeatOption
+import com.claridad.notes.reminders.ReminderEngine
 import com.claridad.notes.reminders.ReminderScheduler
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
@@ -23,12 +27,12 @@ class NotesRepository(
             NoteEntity(
                 id = "welcome-android",
                 title = "Bienvenido a Claridad Notes",
-                content = "Escribe tus notas tal como te salgan, incluso rápido o con errores. Pulsa «Analizar con IA» para revisar una vista previa con ortografía corregida, categoría, tareas, ideas y recordatorios detectados automáticamente.",
+                content = "Escribe tus notas tal como te salgan, incluso rápido o con errores. Pulsa «Analizar IA» para revisar una vista previa con ortografía corregida, categoría, tareas, ideas y recordatorios detectados automáticamente.",
                 summary = "Nota inicial para probar la vista previa de IA y los recordatorios nativos.",
                 category = "General",
                 tags = listOf("inicio", "guia"),
                 tasks = listOf(
-                    NoteTask(UUID.randomUUID().toString(), "Crear una nota nueva y probar Analizar con IA"),
+                    NoteTask(UUID.randomUUID().toString(), "Crear una nota nueva y probar Analizar IA"),
                     NoteTask(UUID.randomUUID().toString(), "Programar tu primer recordatorio nativo")
                 ),
                 ideas = listOf("Usa el chat inteligente para resumir todas tus notas."),
@@ -41,7 +45,13 @@ class NotesRepository(
     }
 
     suspend fun save(note: NoteEntity) {
-        val updated = note.copy(updatedAtMs = System.currentTimeMillis())
+        val hasDue = note.reminderDueAtMs != null
+        val updated = note.copy(
+            reminderAnchorAtMs = if (hasDue) (note.reminderAnchorAtMs ?: note.reminderDueAtMs) else null,
+            reminderRepeat = if (hasDue) RepeatOption.fromValue(note.reminderRepeat).value else RepeatOption.NONE.value,
+            reminderCompleted = if (hasDue) note.reminderCompleted else false,
+            updatedAtMs = System.currentTimeMillis()
+        )
         dao.upsert(updated)
         ReminderScheduler.schedule(context, updated)
     }
@@ -52,4 +62,40 @@ class NotesRepository(
     }
 
     suspend fun getById(noteId: String): NoteEntity? = dao.getById(noteId)
+
+    suspend fun exportBackupJson(): String {
+        return BackupManager.exportToJson(dao.getAllOnce())
+    }
+
+    suspend fun importBackupJson(rawJson: String, replaceAll: Boolean): ImportSummary {
+        val incoming = BackupManager.parseBackupJson(rawJson)
+        val existing = dao.getAllOnce()
+        val nowMs = System.currentTimeMillis()
+
+        val summary: ImportSummary
+        val toSchedule: List<NoteEntity>
+
+        if (replaceAll) {
+            existing.forEach { ReminderScheduler.cancel(context, it.id) }
+            val finalNotes = incoming.map { ReminderEngine.onBootReschedule(it, nowMs) }
+            dao.replaceAll(finalNotes)
+            toSchedule = finalNotes
+            summary = ImportSummary(
+                totalInFile = incoming.size,
+                importedOrUpdated = finalNotes.size,
+                keptExisting = 0
+            )
+        } else {
+            val (_, delta, mergeSummary) = BackupManager.mergeNotesWithDelta(existing, incoming)
+            val reconciledDelta = delta.map { ReminderEngine.onBootReschedule(it, nowMs) }
+            if (reconciledDelta.isNotEmpty()) {
+                dao.upsertAll(reconciledDelta)
+            }
+            toSchedule = reconciledDelta
+            summary = mergeSummary
+        }
+
+        toSchedule.forEach { ReminderScheduler.schedule(context, it) }
+        return summary
+    }
 }

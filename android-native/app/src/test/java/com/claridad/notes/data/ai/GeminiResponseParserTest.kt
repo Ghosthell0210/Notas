@@ -1,0 +1,150 @@
+package com.claridad.notes.data.ai
+
+import com.claridad.notes.data.local.NoteEntity
+import com.claridad.notes.data.model.NoteTask
+import com.claridad.notes.reminders.ReminderEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+class GeminiResponseParserTest {
+    private val madrid = ZoneId.of("Europe/Madrid")
+
+    @Test
+    fun cleanJson_stripsMarkdownFencesAnyCaseAndSurroundingProse() {
+        val fenced = """
+            ```JSON
+            {"suggestedTitle": "Dentista"}
+            ```
+            Espero que te sea útil.
+        """.trimIndent()
+        assertEquals("""{"suggestedTitle": "Dentista"}""", GeminiResponseParser.cleanJson(fenced))
+
+        val prose = """Aquí tienes el resultado: {"ok": true} ¡Listo!"""
+        assertEquals("""{"ok": true}""", GeminiResponseParser.cleanJson(prose))
+
+        assertEquals("", GeminiResponseParser.cleanJson("   "))
+    }
+
+    @Test
+    fun extractInteractionText_prefersDirectOutputText() {
+        val body = """
+            {
+              "output_text": "Respuesta directa [[nota:n1]]",
+              "steps": []
+            }
+        """.trimIndent()
+        assertEquals("Respuesta directa [[nota:n1]]", GeminiResponseParser.extractInteractionText(body))
+    }
+
+    @Test
+    fun extractInteractionText_fallsBackToLastModelOutputStep() {
+        val body = """
+            {
+              "output_text": "   ",
+              "steps": [
+                {"type": "model_output", "content": [{"type": "text", "text": "Primera"}]},
+                {"type": "thought", "content": [{"type": "text", "text": "Razonamiento interno"}]},
+                {"type": "model_output", "content": [
+                  {"type": "text", "text": "Hola "},
+                  {"type": "image", "url": "ignored"},
+                  {"type": "text", "text": "mundo"}
+                ]}
+              ]
+            }
+        """.trimIndent()
+        assertEquals("Hola mundo", GeminiResponseParser.extractInteractionText(body))
+    }
+
+    @Test
+    fun extractInteractionText_handlesMalformedOrUnexpectedShapesSafely() {
+        assertNull(GeminiResponseParser.extractInteractionText("not json"))
+        assertNull(GeminiResponseParser.extractInteractionText("[]"))
+        assertNull(GeminiResponseParser.extractInteractionText("""{"output_text": 42, "steps": "oops"}"""))
+        assertNull(GeminiResponseParser.extractInteractionText("""{"steps": [123, {"type": "model_output", "content": "bad"}]}"""))
+    }
+
+    @Test
+    fun parseAnalysisResult_parsesFullPayloadAndIgnoresUnknownKeys() {
+        val raw = """
+            ```json
+            {
+              "suggestedTitle": "Cita dentista",
+              "formattedContent": "Llamar mañana al dentista a las 10:00.",
+              "category": "Salud",
+              "tags": ["salud", "cita"],
+              "summary": "Llamar al dentista mañana.",
+              "tasks": ["Confirmar seguro"],
+              "ideas": ["Pedir revisión anual"],
+              "spellingFixes": [{"before": "dentsta", "after": "dentista"}],
+              "detectedReminder": {"hasReminder": true, "dueAt": "2026-12-28T09:00:00Z", "reason": "Menciona mañana a las 10"},
+              "extraIgnored": 123
+            }
+            ```
+        """.trimIndent()
+        val parsed = GeminiResponseParser.parseAnalysisResult(raw)
+        assertEquals("Cita dentista", parsed.suggestedTitle)
+        assertEquals("Salud", parsed.category)
+        assertEquals(1, parsed.spellingFixes.size)
+        assertTrue(parsed.detectedReminder.hasReminder)
+        assertEquals("2026-12-28T09:00:00Z", parsed.detectedReminder.dueAt)
+    }
+
+    @Test
+    fun parseQuickActionResponse_defaultsMissingFields() {
+        val parsed = GeminiResponseParser.parseQuickActionResponse("""{"summary": "Breve"}""")
+        assertEquals("Breve", parsed.summary)
+        assertTrue(parsed.tasks.isEmpty())
+        assertTrue(parsed.ideas.isEmpty())
+    }
+
+    @Test
+    fun parseSemanticSearchMatches_filtersUnknownAndDeduplicatesKeepingOrder() {
+        val raw = """
+            {
+              "matches": [
+                {"noteId": "n2", "reason": "Muy relevante"},
+                {"noteId": "invented", "reason": "No existe"},
+                {"noteId": "n1", "reason": "Relacionada"},
+                {"noteId": "n2", "reason": "Duplicada"}
+              ]
+            }
+        """.trimIndent()
+        val result = GeminiResponseParser.parseSemanticSearchMatches(raw, validIds = setOf("n1", "n2"))
+        assertEquals(listOf("n2", "n1"), result.map { it.noteId })
+        assertEquals("Muy relevante", result[0].reason)
+    }
+
+    @Test
+    fun buildChatNotesContext_handlesEmptyAndAllArchived() {
+        assertEquals("(No hay notas guardadas todavía.)", GeminiResponseParser.buildChatNotesContext(emptyList(), madrid))
+        val archivedOnly = listOf(NoteEntity(id = "a1", title = "Archivada", content = "x", archived = true))
+        assertEquals("(No hay notas guardadas todavía.)", GeminiResponseParser.buildChatNotesContext(archivedOnly, madrid))
+    }
+
+    @Test
+    fun buildChatNotesContext_formatsLocalReminderSnoozeAnchorTasksAndTruncates() {
+        val anchorMs = ZonedDateTime.of(2026, 5, 10, 9, 0, 0, 0, madrid).toInstant().toEpochMilli()
+        val snoozedDueMs = anchorMs + ReminderEngine.ONE_HOUR_MS
+        val note = NoteEntity(
+            id = "n1",
+            title = "",
+            content = "a".repeat(900),
+            category = "Personal",
+            tasks = listOf(NoteTask("t1", "Uno", done = true), NoteTask("t2", "Dos", done = false)),
+            reminderDueAtMs = snoozedDueMs,
+            reminderAnchorAtMs = anchorMs,
+            reminderRepeat = "daily",
+            reminderCompleted = false
+        )
+
+        val ctx = GeminiResponseParser.buildChatNotesContext(listOf(note), zoneId = madrid)
+        assertTrue(ctx.contains("""[ID:n1] "Sin título" (Personal)"""))
+        assertTrue(ctx.contains("[x] Uno | [ ] Dos"))
+        assertTrue(ctx.contains("2026-05-10 10:00 (pendiente, repite: Diario, pospuesto; horario original: 2026-05-10 09:00)"))
+        assertTrue(!ctx.contains("a".repeat(751)))
+    }
+}

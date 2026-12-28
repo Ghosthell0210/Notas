@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.claridad.notes.ClaridadApp
 import com.claridad.notes.MainActivity
@@ -17,40 +18,78 @@ class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val noteId = intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_ID) ?: return
         val action = intent.action
+        val firedOccurrenceMs = intent.getLongExtra(ReminderScheduler.EXTRA_OCCURRENCE_MS, -1L)
+            .takeIf { it > 0L }
 
-        if (action == ACTION_COMPLETE || action == ACTION_SNOOZE_1H) {
-            val pendingResult = goAsync()
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    val dao = AppDatabase.getInstance(context).noteDao()
-                    val note = dao.getById(noteId)
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val dao = AppDatabase.getInstance(context).noteDao()
+                val note = dao.getById(noteId)
+                val nowMs = System.currentTimeMillis()
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                if (action == ACTION_COMPLETE || action == ACTION_SNOOZE_1H) {
                     if (note != null) {
-                        if (action == ACTION_COMPLETE) {
-                            dao.upsert(note.copy(reminderCompleted = true, updatedAtMs = System.currentTimeMillis()))
-                            ReminderScheduler.cancel(context, noteId)
-                        } else {
-                            val snoozeMs = System.currentTimeMillis() + 60 * 60 * 1000L
-                            val updated = note.copy(
-                                reminderDueAtMs = snoozeMs,
-                                reminderCompleted = false,
-                                updatedAtMs = System.currentTimeMillis()
+                        val updated = if (action == ACTION_COMPLETE) {
+                            ReminderEngine.onComplete(
+                                note = note,
+                                nowMs = nowMs,
+                                firedOccurrenceMs = firedOccurrenceMs
                             )
+                        } else {
+                            ReminderEngine.onSnoozeOneHour(note = note, nowMs = nowMs)
+                        }
+                        if (updated != note) {
                             dao.upsert(updated)
                             ReminderScheduler.schedule(context, updated)
                         }
                     }
-                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.cancel(noteId.hashCode())
-                } finally {
-                    pendingResult.finish()
+                    return@launch
                 }
+
+                // Alarm fired: verify note is still active and broadcast isn't stale before notifying
+                if (!ReminderEngine.shouldNotifyForAlarm(note, firedOccurrenceMs, nowMs)) {
+                    return@launch
+                }
+
+                val currentNote = note ?: return@launch
+                val title = currentNote.title.ifBlank {
+                    intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_TITLE) ?: "Recordatorio"
+                }
+                val body = currentNote.summary.ifBlank {
+                    currentNote.content.take(120).ifBlank {
+                        intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_BODY).orEmpty()
+                    }
+                }
+                showNotification(context, nm, noteId, title, body, firedOccurrenceMs)
+
+                val advanced = ReminderEngine.onReminderFired(
+                    note = currentNote,
+                    nowMs = nowMs,
+                    firedOccurrenceMs = firedOccurrenceMs
+                )
+                if (advanced != currentNote) {
+                    dao.upsert(advanced)
+                    ReminderScheduler.schedule(context, advanced)
+                }
+            } catch (err: Exception) {
+                Log.w(TAG, "Failed handling reminder broadcast action=$action", err)
+            } finally {
+                pendingResult.finish()
             }
-            return
         }
+    }
 
-        val title = intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_TITLE) ?: "Recordatorio"
-        val body = intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_BODY).orEmpty()
-
+    private fun showNotification(
+        context: Context,
+        nm: NotificationManager,
+        noteId: String,
+        title: String,
+        body: String,
+        firedOccurrenceMs: Long?
+    ) {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(ReminderScheduler.EXTRA_NOTE_ID, noteId)
@@ -65,6 +104,7 @@ class ReminderReceiver : BroadcastReceiver() {
         val completeIntent = Intent(context, ReminderReceiver::class.java).apply {
             this.action = ACTION_COMPLETE
             putExtra(ReminderScheduler.EXTRA_NOTE_ID, noteId)
+            firedOccurrenceMs?.let { putExtra(ReminderScheduler.EXTRA_OCCURRENCE_MS, it) }
         }
         val completePending = PendingIntent.getBroadcast(
             context,
@@ -76,6 +116,7 @@ class ReminderReceiver : BroadcastReceiver() {
         val snoozeIntent = Intent(context, ReminderReceiver::class.java).apply {
             this.action = ACTION_SNOOZE_1H
             putExtra(ReminderScheduler.EXTRA_NOTE_ID, noteId)
+            firedOccurrenceMs?.let { putExtra(ReminderScheduler.EXTRA_OCCURRENCE_MS, it) }
         }
         val snoozePending = PendingIntent.getBroadcast(
             context,
@@ -95,11 +136,11 @@ class ReminderReceiver : BroadcastReceiver() {
             .addAction(0, "+1 hora", snoozePending)
             .build()
 
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(noteId.hashCode(), notification)
     }
 
     companion object {
+        private const val TAG = "ClaridadReminder"
         const val ACTION_COMPLETE = "com.claridad.notes.ACTION_COMPLETE_REMINDER"
         const val ACTION_SNOOZE_1H = "com.claridad.notes.ACTION_SNOOZE_1H"
     }
