@@ -24,8 +24,8 @@ object LogSanitizer {
 
     private val googleApiKeyRegex = Regex("""AIza[0-9A-Za-z_\-]{12,}""")
     private val bearerRegex = Regex("""(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*""")
-    private val sensitiveQueryRegex = Regex(
-        """(?i)([?&](?:key|api_?key|token|access_token|id_token|refresh_token|secret|password|passwd|cookie|auth|sig|signature)=)[^&\s"'#]+"""
+    private val sensitiveAssignmentRegex = Regex(
+        """(?i)(?<![A-Za-z0-9_])((?:api_?key|apikey|key|token|access_token|id_token|refresh_token|secret|password|passwd|cookie|auth|sig|signature)=)([^\s&"'#,;)]+)"""
     )
     private val sensitiveJsonRegex = Regex(
         """(?i)("(?:x-goog-api-key|api_?key|apikey|token|access_?token|id_?token|refresh_?token|secret|password|cookie|authorization)"\s*:\s*")[^"]*(")"""
@@ -45,7 +45,7 @@ object LogSanitizer {
         }
         out = googleApiKeyRegex.replace(out, "[REDACTED_KEY]")
         out = bearerRegex.replace(out, "Bearer [REDACTED]")
-        out = sensitiveQueryRegex.replace(out) { "${it.groupValues[1]}[REDACTED]" }
+        out = sensitiveAssignmentRegex.replace(out) { "${it.groupValues[1]}[REDACTED]" }
         out = sensitiveJsonRegex.replace(out) { "${it.groupValues[1]}[REDACTED]${it.groupValues[2]}" }
         out = sensitiveHeaderRegex.replace(out) { "${it.groupValues[1]}[REDACTED]" }
         return out

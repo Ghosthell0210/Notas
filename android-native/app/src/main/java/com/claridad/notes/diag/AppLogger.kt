@@ -12,6 +12,9 @@ import java.io.File
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 data class LogStats(
     val fileBytes: Long,
@@ -37,6 +40,9 @@ object AppLogger {
 
     private val lock = Any()
     private val recentBuffer = ArrayDeque<String>(MAX_MEMORY_LINES)
+    private val writerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "claridad-log-writer").apply { isDaemon = true }
+    }
     private var logDir: File? = null
     private var currentFile: File? = null
     private var prevFile: File? = null
@@ -87,24 +93,51 @@ object AppLogger {
 
     fun d(tag: String, message: String) {
         Log.d(tag, LogSanitizer.sanitize(message, extraSecrets))
-        writeEntrySync("DEBUG", tag, Thread.currentThread().name, message, null)
+        enqueueEntry("DEBUG", tag, Thread.currentThread().name, message, null)
     }
 
     fun i(tag: String, message: String) {
         Log.i(tag, LogSanitizer.sanitize(message, extraSecrets))
-        writeEntrySync("INFO", tag, Thread.currentThread().name, message, null)
+        enqueueEntry("INFO", tag, Thread.currentThread().name, message, null)
     }
 
     fun w(tag: String, message: String, throwable: Throwable? = null) {
         val safeMsg = LogSanitizer.sanitize(message, extraSecrets)
         if (throwable != null) Log.w(tag, safeMsg, throwable) else Log.w(tag, safeMsg)
-        writeEntrySync("WARN", tag, Thread.currentThread().name, message, throwable)
+        enqueueEntry("WARN", tag, Thread.currentThread().name, message, throwable)
     }
 
     fun e(tag: String, message: String, throwable: Throwable? = null) {
         val safeMsg = LogSanitizer.sanitize(message, extraSecrets)
         if (throwable != null) Log.e(tag, safeMsg, throwable) else Log.e(tag, safeMsg)
-        writeEntrySync("ERROR", tag, Thread.currentThread().name, message, throwable)
+        enqueueEntry("ERROR", tag, Thread.currentThread().name, message, throwable)
+    }
+
+    private fun enqueueEntry(
+        level: String,
+        tag: String,
+        threadName: String,
+        message: String,
+        throwable: Throwable?
+    ) {
+        val timestampMs = System.currentTimeMillis()
+        val entry = LogSanitizer.formatEntry(
+            timestampMs = timestampMs,
+            level = level,
+            tag = tag,
+            threadName = threadName,
+            message = message,
+            throwable = throwable,
+            extraSecrets = extraSecrets
+        )
+        synchronized(lock) {
+            appendRecentLocked(entry.lineSequence().firstOrNull() ?: entry)
+        }
+        try {
+            writerExecutor.execute { appendToDisk(entry) }
+        } catch (err: Exception) {
+            Log.w(INTERNAL_TAG, "Failed enqueueing async log entry", err)
+        }
     }
 
     private fun writeEntrySync(
@@ -125,6 +158,12 @@ object AppLogger {
         )
         synchronized(lock) {
             appendRecentLocked(entry.lineSequence().firstOrNull() ?: entry)
+        }
+        appendToDisk(entry)
+    }
+
+    private fun appendToDisk(entry: String) {
+        synchronized(lock) {
             val file = currentFile ?: return
             try {
                 if (file.exists() && file.length() > MAX_FILE_BYTES) {
@@ -140,6 +179,14 @@ object AppLogger {
             } catch (err: Exception) {
                 Log.w(INTERNAL_TAG, "Failed appending log entry", err)
             }
+        }
+    }
+
+    private fun awaitPendingWrites() {
+        try {
+            writerExecutor.submit {}.get(2, TimeUnit.SECONDS)
+        } catch (err: Exception) {
+            Log.w(INTERNAL_TAG, "Timed out waiting for log writer flush", err)
         }
     }
 
@@ -169,31 +216,35 @@ object AppLogger {
         if (list.size <= maxLines) list else list.takeLast(maxLines)
     }
 
-    fun getStats(): LogStats = synchronized(lock) {
-        val cur = currentFile
-        val prev = prevFile
-        val bytes = (cur?.takeIf { it.exists() }?.length() ?: 0L) +
-            (prev?.takeIf { it.exists() }?.length() ?: 0L)
-        val lines = try {
-            val all = mutableListOf<String>()
-            if (prev != null && prev.exists()) all.addAll(prev.readLines(Charsets.UTF_8))
-            if (cur != null && cur.exists()) all.addAll(cur.readLines(Charsets.UTF_8))
-            all
-        } catch (err: Exception) {
-            Log.w(INTERNAL_TAG, "Failed computing log stats", err)
-            recentBuffer.toList()
+    fun getStats(): LogStats {
+        awaitPendingWrites()
+        return synchronized(lock) {
+            val cur = currentFile
+            val prev = prevFile
+            val bytes = (cur?.takeIf { it.exists() }?.length() ?: 0L) +
+                (prev?.takeIf { it.exists() }?.length() ?: 0L)
+            val lines = try {
+                val all = mutableListOf<String>()
+                if (prev != null && prev.exists()) all.addAll(prev.readLines(Charsets.UTF_8))
+                if (cur != null && cur.exists()) all.addAll(cur.readLines(Charsets.UTF_8))
+                all
+            } catch (err: Exception) {
+                Log.w(INTERNAL_TAG, "Failed computing log stats", err)
+                recentBuffer.toList()
+            }
+            val summary = LogSanitizer.buildSummary(lines)
+            LogStats(
+                fileBytes = bytes,
+                totalLines = summary.totalLines,
+                warnCount = summary.warnCount,
+                errorCount = summary.errorCount,
+                fatalCount = summary.fatalCount
+            )
         }
-        val summary = LogSanitizer.buildSummary(lines)
-        LogStats(
-            fileBytes = bytes,
-            totalLines = summary.totalLines,
-            warnCount = summary.warnCount,
-            errorCount = summary.errorCount,
-            fatalCount = summary.fatalCount
-        )
     }
 
     fun buildExportText(context: Context): String {
+        awaitPendingWrites()
         val header = buildString {
             appendLine("=== CLARIDAD NOTES DIAGNOSTIC LOG ===")
             appendLine(buildDeviceBanner(context.applicationContext))
@@ -236,6 +287,7 @@ object AppLogger {
     }
 
     fun clear(context: Context) {
+        awaitPendingWrites()
         synchronized(lock) {
             recentBuffer.clear()
             listOf(currentFile, prevFile, exportFile).forEach { file ->

@@ -88,6 +88,7 @@ class MainActivity : FragmentActivity() {
 
     private var pendingImportReplaceAll: Boolean = false
     private var voiceTargetAppend: Boolean = false
+    private var pendingIncomingIntent: Intent? = null
     private var lastBackupExportState by mutableLongStateOf(0L)
     private var backupDismissedUntilState by mutableLongStateOf(0L)
     private var biometricEnabledState by mutableStateOf(false)
@@ -156,9 +157,11 @@ class MainActivity : FragmentActivity() {
         AppLogger.i(TAG, "onCreate savedInstance=${savedInstanceState != null} action=${intent?.action} biometricEnabled=$biometricEnabledState unlocked=$unlockedState")
 
         requestNotificationPermissionIfNeeded()
-        handleIncomingIntent(intent)
-
-        if (!unlockedState) {
+        if (unlockedState) {
+            handleIncomingIntent(intent)
+        } else {
+            pendingIncomingIntent = intent
+            AppLogger.i(TAG, "Deferred incoming intent until unlock action=${intent?.action}")
             promptBiometricUnlock()
         }
 
@@ -378,7 +381,19 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIncomingIntent(intent)
+        if (unlockedState) {
+            handleIncomingIntent(intent)
+        } else {
+            pendingIncomingIntent = intent
+            AppLogger.i(TAG, "Deferred onNewIntent until unlock action=${intent.action}")
+            promptBiometricUnlock()
+        }
+    }
+
+    private fun processPendingIntentIfAny() {
+        val pending = pendingIncomingIntent ?: return
+        pendingIncomingIntent = null
+        handleIncomingIntent(pending)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -446,6 +461,7 @@ class MainActivity : FragmentActivity() {
         if (!isBiometricAvailable()) {
             AppLogger.w(TAG, "Biometric unavailable during unlock prompt; unlocking")
             unlockedState = true
+            processPendingIntentIfAny()
             return
         }
         val executor = ContextCompat.getMainExecutor(this)
@@ -456,6 +472,7 @@ class MainActivity : FragmentActivity() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     AppLogger.i(TAG, "Biometric auth succeeded")
                     unlockedState = true
+                    processPendingIntentIfAny()
                 }
 
                 override fun onAuthenticationFailed() {
