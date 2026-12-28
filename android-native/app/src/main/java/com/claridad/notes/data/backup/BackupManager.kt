@@ -34,8 +34,8 @@ data class BackupNote(
     val reminderAnchorAtMs: Long? = null,
     val reminderCompleted: Boolean = false,
     val reminderRepeat: String = "none",
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
 )
 
 data class ImportSummary(
