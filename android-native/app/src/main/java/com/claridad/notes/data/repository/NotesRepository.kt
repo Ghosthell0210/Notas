@@ -52,8 +52,21 @@ class NotesRepository(
             reminderCompleted = if (hasDue) note.reminderCompleted else false,
             updatedAtMs = System.currentTimeMillis()
         )
+        val previous = dao.getById(updated.id)
         dao.upsert(updated)
-        ReminderScheduler.schedule(context, updated)
+        val alarmChanged = previous == null ||
+            previous.reminderDueAtMs != updated.reminderDueAtMs ||
+            previous.reminderCompleted != updated.reminderCompleted ||
+            previous.reminderRepeat != updated.reminderRepeat ||
+            previous.archived != updated.archived ||
+            (updated.reminderDueAtMs != null && (
+                previous.title != updated.title ||
+                    previous.summary != updated.summary ||
+                    previous.content.take(120) != updated.content.take(120)
+                ))
+        if (alarmChanged) {
+            ReminderScheduler.schedule(context, updated)
+        }
     }
 
     suspend fun delete(noteId: String) {

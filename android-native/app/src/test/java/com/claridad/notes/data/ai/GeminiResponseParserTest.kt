@@ -147,4 +147,26 @@ class GeminiResponseParserTest {
         assertTrue(ctx.contains("2026-05-10 10:00 (pendiente, repite: Diario, pospuesto; horario original: 2026-05-10 09:00)"))
         assertTrue(!ctx.contains("a".repeat(751)))
     }
+
+    @Test
+    fun mapHttpError_mapsStatusCodesToFriendlySpanishMessages() {
+        assertTrue(GeminiResponseParser.mapHttpError(400).contains("400"))
+        assertTrue(GeminiResponseParser.mapHttpError(401).contains("GEMINI_API_KEY"))
+        assertTrue(GeminiResponseParser.mapHttpError(403).contains("GEMINI_API_KEY"))
+        assertTrue(GeminiResponseParser.mapHttpError(404).contains("404"))
+        assertTrue(GeminiResponseParser.mapHttpError(429).contains("límite"))
+        assertTrue(GeminiResponseParser.mapHttpError(503).contains("503"))
+    }
+
+    @Test
+    fun mapNetworkError_mapsOfflineTimeoutAndSerializationErrors() {
+        assertTrue(GeminiResponseParser.mapNetworkError(java.net.UnknownHostException("host")).contains("Sin conexión"))
+        assertTrue(GeminiResponseParser.mapNetworkError(java.net.ConnectException("refused")).contains("Sin conexión"))
+        assertTrue(GeminiResponseParser.mapNetworkError(java.net.SocketTimeoutException("timeout")).contains("tardó demasiado"))
+        assertTrue(
+            GeminiResponseParser.mapNetworkError(kotlinx.serialization.SerializationException("bad"))
+                .contains("formato inesperado")
+        )
+        assertEquals("Fallo concreto", GeminiResponseParser.mapNetworkError(IllegalStateException("Fallo concreto")))
+    }
 }

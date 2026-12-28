@@ -40,15 +40,32 @@ jobs:
             echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android-native/app/google-services.json
           fi
 
-      - name: Ejecutar pruebas unitarias y compilar APK Debug Nativo
+      - name: Preparar keystore Release (opcional)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/claridad-release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/claridad-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Secrets de keystore Release no configurados; se generara app-release-unsigned.apk."
+          fi
+
+      - name: Ejecutar pruebas unitarias y compilar Debug + Release
         working-directory: android-native
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "::warning::Secret GEMINI_API_KEY no configurado. El APK se compilara sin clave de IA."
           fi
-          gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace --no-daemon
 
       - name: Subir reportes de pruebas (si fallan)
         if: failure()
@@ -61,13 +78,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Renombrar artefacto APK
+      - name: Preparar artefactos y tamaños finales
         run: |
           cp android-native/app/build/outputs/apk/debug/app-debug.apk claridad-notes-debug.apk
+          if [ -f android-native/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android-native/app/build/outputs/apk/release/app-release.apk claridad-notes-release.apk
+          elif [ -f android-native/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp android-native/app/build/outputs/apk/release/app-release-unsigned.apk claridad-notes-release-unsigned.apk
+          fi
+          echo "Commit: $GITHUB_SHA"
+          ls -lh claridad-notes-*.apk
 
-      - name: Subir APK descargable
+      - name: Subir APK Debug
         uses: actions/upload-artifact@v4
         with:
           name: claridad-notes-native-apk
           path: claridad-notes-debug.apk
+          retention-days: 30
+
+      - name: Subir APK Release (R8)
+        uses: actions/upload-artifact@v4
+        with:
+          name: claridad-notes-release-apk
+          path: claridad-notes-release*.apk
+          if-no-files-found: warn
           retention-days: 30

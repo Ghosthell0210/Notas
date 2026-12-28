@@ -7,10 +7,15 @@ import com.claridad.notes.data.model.RepeatOption
 import com.claridad.notes.data.model.SemanticSearchMatch
 import com.claridad.notes.data.model.SemanticSearchResponse
 import com.claridad.notes.reminders.ReminderEngine
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -24,6 +29,34 @@ object GeminiResponseParser {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val fencedBlockRegex = Regex("""```(?:[a-zA-Z]+)?\s*([\s\S]*?)```""")
     private val localDateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+    /**
+     * Maps HTTP status codes from Gemini into safe, clear Spanish messages
+     * without leaking raw server payloads or credentials.
+     */
+    fun mapHttpError(statusCode: Int): String = when (statusCode) {
+        400 -> "La solicitud a Gemini no pudo procesarse (400). Intenta acortar o simplificar la nota."
+        401, 403 -> "La clave GEMINI_API_KEY no es válida o no tiene permisos ($statusCode)."
+        404 -> "El modelo configurado en el APK no está disponible ($statusCode)."
+        429 -> "Se alcanzó el límite de solicitudes de Gemini (429). Espera unos segundos e inténtalo de nuevo."
+        in 500..599 -> "Gemini no está disponible temporalmente ($statusCode). Tus notas siguen seguras en el teléfono."
+        else -> "Error al comunicarse con Gemini (HTTP $statusCode)."
+    }
+
+    /**
+     * Maps network, timeout, and serialization failures into friendly Spanish messages.
+     */
+    fun mapNetworkError(error: Throwable): String = when (error) {
+        is UnknownHostException, is ConnectException ->
+            "Sin conexión a Internet. Tus notas y recordatorios siguen funcionando en local."
+        is SocketTimeoutException, is InterruptedIOException ->
+            "Gemini tardó demasiado en responder. Inténtalo de nuevo en un momento."
+        is SerializationException ->
+            "Gemini devolvió una respuesta con formato inesperado. Inténtalo de nuevo."
+        else ->
+            error.message?.takeIf { it.isNotBlank() }
+                ?: "No se pudo completar la operación con Gemini."
+    }
 
     /**
      * Strips Markdown code fences (any casing) or leading/trailing prose around a JSON object.
@@ -120,13 +153,14 @@ object GeminiResponseParser {
                 "\nTareas: " + n.tasks.joinToString(" | ") { "${if (it.done) "[x]" else "[ ]"} ${it.text}" }
             } else ""
 
+            val anchorMs = n.reminderAnchorAtMs
             val remText = n.reminderDueAtMs?.let { dueMs ->
                 val localDue = ZonedDateTime.ofInstant(Instant.ofEpochMilli(dueMs), zoneId)
                     .format(localDateTimeFormatter)
                 val status = if (n.reminderCompleted) "completado" else "pendiente"
                 val repeat = RepeatOption.fromValue(n.reminderRepeat)
-                val anchorHint = if (n.reminderAnchorAtMs != null && ReminderEngine.isSnoozed(n, zoneId)) {
-                    val localAnchor = ZonedDateTime.ofInstant(Instant.ofEpochMilli(n.reminderAnchorAtMs), zoneId)
+                val anchorHint = if (anchorMs != null && ReminderEngine.isSnoozed(n, zoneId)) {
+                    val localAnchor = ZonedDateTime.ofInstant(Instant.ofEpochMilli(anchorMs), zoneId)
                         .format(localDateTimeFormatter)
                     ", pospuesto; horario original: $localAnchor"
                 } else ""

@@ -1,9 +1,12 @@
 package com.claridad.notes.ui
 
 import android.app.Application
+import android.database.sqlite.SQLiteFullException
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.claridad.notes.ClaridadApp
+import com.claridad.notes.data.ai.GeminiResponseParser
 import com.claridad.notes.data.local.NoteEntity
 import com.claridad.notes.data.model.AiAnalysisResult
 import com.claridad.notes.data.model.ChatMessage
@@ -64,7 +67,20 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     val chatBusy: StateFlow<Boolean> = _chatBusy.asStateFlow()
 
     init {
-        viewModelScope.launch { repo.seedIfEmpty() }
+        runStorageOp("seed") { repo.seedIfEmpty() }
+    }
+
+    private fun runStorageOp(action: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            runCatching { block() }.onFailure { err ->
+                Log.w(TAG, "Storage operation failed: $action", err)
+                _statusMessage.value = if (err is SQLiteFullException) {
+                    "Almacenamiento insuficiente en el teléfono. Libera espacio para guardar cambios."
+                } else {
+                    "No se pudo guardar el cambio: ${err.message ?: "error de almacenamiento"}"
+                }
+            }
+        }
     }
 
     fun clearStatus() {
@@ -80,7 +96,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openNoteById(noteId: String) {
-        viewModelScope.launch {
+        runStorageOp("openById") {
             repo.getById(noteId)?.let { _selectedNote.value = it }
         }
     }
@@ -103,14 +119,14 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             updatedAtMs = now
         )
         _selectedNote.value = note
-        viewModelScope.launch { repo.save(note) }
+        runStorageOp("create") { repo.save(note) }
     }
 
     fun updateDraft(transform: (NoteEntity) -> NoteEntity) {
         val current = _selectedNote.value ?: return
         val updated = transform(current).copy(updatedAtMs = System.currentTimeMillis())
         _selectedNote.value = updated
-        viewModelScope.launch { repo.save(updated) }
+        runStorageOp("update") { repo.save(updated) }
     }
 
     fun setReminder(dueAtMs: Long, repeatRaw: String) {
@@ -132,7 +148,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteNote(noteId: String) {
-        viewModelScope.launch {
+        runStorageOp("delete") {
             repo.delete(noteId)
             if (_selectedNote.value?.id == noteId) _selectedNote.value = null
             _statusMessage.value = "Nota eliminada"
@@ -142,14 +158,14 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleArchive(note: NoteEntity) {
         val updated = note.copy(archived = !note.archived, updatedAtMs = System.currentTimeMillis())
         if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
-        viewModelScope.launch {
+        runStorageOp("archive") {
             repo.save(updated)
             _statusMessage.value = if (updated.archived) "Nota archivada" else "Nota restaurada"
         }
     }
 
     fun toggleReminderCompleted(note: NoteEntity) {
-        viewModelScope.launch {
+        runStorageOp("toggleReminder") {
             val nowMs = System.currentTimeMillis()
             val updated = if (note.reminderRepeat != "none") {
                 ReminderEngine.onComplete(note = note, nowMs = nowMs)
@@ -165,7 +181,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun snoozeReminderOneHour(note: NoteEntity) {
-        viewModelScope.launch {
+        runStorageOp("snooze1h") {
             val updated = ReminderEngine.onSnoozeOneHour(note = note, nowMs = System.currentTimeMillis())
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
@@ -174,7 +190,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun snoozeReminderTomorrow(note: NoteEntity) {
-        viewModelScope.launch {
+        runStorageOp("snoozeTomorrow") {
             val updated = ReminderEngine.onSnoozeTomorrow(note = note, nowMs = System.currentTimeMillis())
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
@@ -193,10 +209,11 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { result ->
                 _preview.value = PreviewState(open = true, loading = false, result = result)
             }.onFailure { err ->
+                Log.w(TAG, "AI analysis failed", err)
                 _preview.value = PreviewState(
                     open = true,
                     loading = false,
-                    error = err.message ?: "Error al analizar la nota"
+                    error = GeminiResponseParser.mapNetworkError(err)
                 )
             }
         }
@@ -289,7 +306,8 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _statusMessage.value = "${action.label} completado"
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Error de IA"
+                Log.w(TAG, "AI quick action failed: $action", err)
+                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
             }
             _quickBusy.value = null
         }
@@ -307,7 +325,8 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                     _statusMessage.value = "No se encontraron notas relacionadas."
                 }
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Error en búsqueda IA"
+                Log.w(TAG, "AI semantic search failed", err)
+                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
             }
             _searchBusy.value = false
         }
@@ -333,7 +352,8 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                     text = reply
                 )
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Error en el chat IA"
+                Log.w(TAG, "AI chat failed", err)
+                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
             }
             _chatBusy.value = false
         }
@@ -356,7 +376,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             updatedAtMs = now
         )
         _selectedNote.value = note
-        viewModelScope.launch { repo.save(note) }
+        runStorageOp("saveChatNote") { repo.save(note) }
     }
 
     suspend fun buildBackupJson(): String = repo.exportBackupJson()
@@ -373,8 +393,17 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                     "Copia importada: ${summary.importedOrUpdated} nuevas/actualizadas, ${summary.keptExisting} conservadas."
                 }
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "No se pudo importar la copia de seguridad."
+                Log.w(TAG, "Backup import failed", err)
+                _statusMessage.value = if (err is SQLiteFullException) {
+                    "Almacenamiento insuficiente para restaurar la copia."
+                } else {
+                    err.message ?: "No se pudo importar la copia de seguridad."
+                }
             }
         }
+    }
+
+    private companion object {
+        const val TAG = "ClaridadVM"
     }
 }

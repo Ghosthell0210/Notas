@@ -65,13 +65,19 @@ class GeminiClient {
             .post(bodyObj.toString().toRequestBody(mediaType))
             .build()
 
-        client.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IllegalStateException("Error Gemini (${response.code}): ${raw.take(260)}")
+        try {
+            client.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(GeminiResponseParser.mapHttpError(response.code))
+                }
+                GeminiResponseParser.extractInteractionText(raw)
+                    ?: throw IllegalStateException("Gemini devolvió una respuesta vacía. Inténtalo de nuevo.")
             }
-            GeminiResponseParser.extractInteractionText(raw)
-                ?: throw IllegalStateException("Respuesta vacía de Gemini.")
+        } catch (err: IllegalStateException) {
+            throw err
+        } catch (err: Exception) {
+            throw IllegalStateException(GeminiResponseParser.mapNetworkError(err), err)
         }
     }
 
