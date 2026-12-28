@@ -213,4 +213,25 @@ class BackupManagerTest {
         }
         BackupManager.parseBackupJson("""{"version":1,"exportedAtMs":1,"notes":[$notesJson]}""")
     }
+
+    @Test
+    fun parseBackupJson_preservesDeletedAtMsAndDefaultsLegacyToNull() {
+        val trashed = NoteEntity(
+            id = "trash-1",
+            title = "En papelera",
+            content = "Texto",
+            deletedAtMs = 1_700_002_000_000L,
+            updatedAtMs = 1_700_002_000_000L
+        )
+        val json = BackupManager.exportToJson(listOf(trashed), nowMs = 1_700_003_000_000L)
+        val parsed = BackupManager.parseBackupJson(json)
+        assertEquals(1_700_002_000_000L, parsed[0].deletedAtMs)
+
+        val legacyJson = """{"version":1,"exportedAtMs":1,"notes":[{"id":"legacy","title":"Vieja","updatedAtMs":10}]}"""
+        val legacyParsed = BackupManager.parseBackupJson(legacyJson)
+        assertNull(legacyParsed[0].deletedAtMs)
+
+        val negativeJson = """{"version":1,"exportedAtMs":1,"notes":[{"id":"neg","deletedAtMs":-50,"updatedAtMs":10}]}"""
+        assertNull(BackupManager.parseBackupJson(negativeJson)[0].deletedAtMs)
+    }
 }

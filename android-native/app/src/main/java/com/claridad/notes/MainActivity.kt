@@ -1,42 +1,63 @@
 package com.claridad.notes
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.util.Log
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.claridad.notes.data.local.AppPrefs
+import com.claridad.notes.domain.AppPolicies
 import com.claridad.notes.reminders.ReminderScheduler
 import com.claridad.notes.ui.AiPreviewDialog
 import com.claridad.notes.ui.NotesViewModel
@@ -47,20 +68,48 @@ import com.claridad.notes.ui.screens.NotesListScreen
 import com.claridad.notes.ui.screens.RemindersScreen
 import com.claridad.notes.ui.theme.ClaridadColors
 import com.claridad.notes.ui.theme.ClaridadTheme
+import com.claridad.notes.widget.ClaridadWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val viewModel: NotesViewModel by viewModels()
+    private lateinit var prefs: AppPrefs
+
     private var pendingImportReplaceAll: Boolean = false
+    private var voiceTargetAppend: Boolean = false
+    private var lastBackupExportState by mutableLongStateOf(0L)
+    private var backupDismissedUntilState by mutableLongStateOf(0L)
+    private var biometricEnabledState by mutableStateOf(false)
+    private var unlockedState by mutableStateOf(true)
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* handled gracefully by Android */ }
+
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotEmpty()) {
+                if (voiceTargetAppend && viewModel.selectedNote.value != null) {
+                    viewModel.appendDictatedText(spoken)
+                } else {
+                    viewModel.createNoteFromIncomingText(title = "", content = spoken, autoAnalyze = true)
+                }
+            }
+        }
+    }
 
     private val exportBackupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -80,15 +129,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = AppPrefs(this)
+        lastBackupExportState = prefs.lastBackupExportMs
+        backupDismissedUntilState = prefs.backupReminderDismissedUntilMs
+        biometricEnabledState = prefs.biometricLockEnabled
+        unlockedState = !(biometricEnabledState && isBiometricAvailable())
+
         requestNotificationPermissionIfNeeded()
-        handleDeepLink(intent)
+        handleIncomingIntent(intent)
+
+        if (!unlockedState) {
+            promptBiometricUnlock()
+        }
 
         setContent {
             ClaridadTheme {
+                if (!unlockedState) {
+                    LockScreen(onUnlock = { promptBiometricUnlock() })
+                    return@ClaridadTheme
+                }
+
                 val notes by viewModel.notes.collectAsState()
                 val selectedNote by viewModel.selectedNote.collectAsState()
                 val preview by viewModel.preview.collectAsState()
-                val status by viewModel.statusMessage.collectAsState()
+                val notice by viewModel.notice.collectAsState()
                 val quickBusy by viewModel.quickBusy.collectAsState()
                 val chatMessages by viewModel.chatMessages.collectAsState()
                 val chatBusy by viewModel.chatBusy.collectAsState()
@@ -99,9 +163,16 @@ class MainActivity : ComponentActivity() {
                 var showBackupDialog by remember { mutableStateOf(false) }
                 val snackbarHostState = remember { SnackbarHostState() }
 
-                LaunchedEffect(status) {
-                    status?.let {
-                        snackbarHostState.showSnackbar(it)
+                LaunchedEffect(notice) {
+                    notice?.let { current ->
+                        val result = snackbarHostState.showSnackbar(
+                            message = current.message,
+                            actionLabel = current.undoLabel,
+                            duration = if (current.undoLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            current.onUndo?.invoke()
+                        }
                         viewModel.clearStatus()
                     }
                 }
@@ -155,6 +226,7 @@ class MainActivity : ComponentActivity() {
                                 onBack = { viewModel.closeEditor() },
                                 onChange = { viewModel.updateDraft(it) },
                                 onAnalyze = { viewModel.analyzeCurrentNote() },
+                                onStartDictation = { launchVoiceInput(appendToCurrent = true) },
                                 onQuickAction = { viewModel.runQuickAction(it) },
                                 onToggleArchive = { viewModel.toggleArchive(active) },
                                 onSetReminder = { dueMs, repeatRaw -> viewModel.setReminder(dueMs, repeatRaw) },
@@ -175,12 +247,31 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             when (tab) {
-                                0 -> NotesListScreen(
-                                    notes = notes,
-                                    onOpenNote = { viewModel.openNote(it) },
-                                    onCreateNote = { viewModel.createNewNote() },
-                                    onOpenBackup = { showBackupDialog = true }
-                                )
+                                0 -> {
+                                    val nonDeletedCount = notes.count { it.deletedAtMs == null }
+                                    val showBackupReminder = AppPolicies.shouldRemindBackup(
+                                        lastExportMs = lastBackupExportState,
+                                        nowMs = System.currentTimeMillis(),
+                                        nonDeletedNotesCount = nonDeletedCount,
+                                        dismissedUntilMs = backupDismissedUntilState
+                                    )
+                                    NotesListScreen(
+                                        notes = notes,
+                                        showBackupReminder = showBackupReminder,
+                                        onDismissBackupReminder = {
+                                            val until = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(7)
+                                            prefs.backupReminderDismissedUntilMs = until
+                                            backupDismissedUntilState = until
+                                        },
+                                        onOpenNote = { viewModel.openNote(it) },
+                                        onCreateNote = { viewModel.createNewNote() },
+                                        onStartVoiceNote = { launchVoiceInput(appendToCurrent = false) },
+                                        onRestoreFromTrash = { viewModel.restoreFromTrash(it) },
+                                        onDeletePermanently = { viewModel.deletePermanently(it) },
+                                        onEmptyTrash = { viewModel.emptyTrash() },
+                                        onOpenBackup = { showBackupDialog = true }
+                                    )
+                                }
                                 1 -> RemindersScreen(
                                     notes = notes,
                                     onOpenNote = { viewModel.openNote(it) },
@@ -200,21 +291,35 @@ class MainActivity : ComponentActivity() {
                                     onSemanticSearch = { viewModel.runSemanticSearch(it) },
                                     onClearSearch = { viewModel.clearSemanticSearch() },
                                     onOpenNote = { viewModel.openNote(it) },
-                                    onSaveReplyAsNote = { viewModel.saveTextAsNote(it) }
+                                    onSaveReplyAsNote = { viewModel.saveTextAsNote(it) },
+                                    onAppendTasksToNote = { noteId, tasks -> viewModel.appendTasksToNote(noteId, tasks) }
                                 )
                             }
                         }
                     }
 
                     if (showBackupDialog) {
-                        val archivedCount = notes.count { it.archived }
+                        val archivedCount = notes.count { it.deletedAtMs == null && it.archived }
+                        val trashedCount = notes.count { it.deletedAtMs != null }
                         val pendingRemCount = notes.count {
-                            !it.archived && it.reminderDueAtMs != null && !it.reminderCompleted
+                            it.deletedAtMs == null && !it.archived && it.reminderDueAtMs != null && !it.reminderCompleted
                         }
+                        val bioAvailable = isBiometricAvailable()
                         BackupDialog(
-                            totalNotes = notes.size,
+                            totalNotes = notes.count { it.deletedAtMs == null },
                             archivedNotes = archivedCount,
+                            trashedNotes = trashedCount,
                             pendingReminders = pendingRemCount,
+                            lastBackupExportMs = lastBackupExportState,
+                            biometricAvailable = bioAvailable,
+                            biometricEnabled = biometricEnabledState,
+                            onToggleBiometric = { enabled ->
+                                prefs.biometricLockEnabled = enabled
+                                biometricEnabledState = enabled
+                                viewModel.postMessage(
+                                    if (enabled) "Bloqueo con huella/PIN activado" else "Bloqueo desactivado"
+                                )
+                            },
                             geminiConfigured = viewModel.geminiConfigured,
                             onExportBackup = {
                                 showBackupDialog = false
@@ -236,12 +341,92 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleDeepLink(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleDeepLink(intent: Intent?) {
-        val noteId = intent?.getStringExtra(ReminderScheduler.EXTRA_NOTE_ID) ?: return
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        // Handle text shared from other apps (ACTION_SEND)
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            val sharedTitle = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+            if (sharedText.isNotEmpty()) {
+                viewModel.createNoteFromIncomingText(sharedTitle, sharedText, autoAnalyze = false)
+                intent.action = null
+            }
+            return
+        }
+
+        // Handle quick actions from home screen widget
+        when (intent.getStringExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)) {
+            ClaridadWidgetProvider.QUICK_NEW_NOTE -> {
+                viewModel.createNewNote()
+                intent.removeExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)
+                return
+            }
+            ClaridadWidgetProvider.QUICK_NEW_VOICE -> {
+                intent.removeExtra(ClaridadWidgetProvider.EXTRA_QUICK_ACTION)
+                if (unlockedState) launchVoiceInput(appendToCurrent = false)
+                return
+            }
+        }
+
+        // Handle notification deep link
+        val noteId = intent.getStringExtra(ReminderScheduler.EXTRA_NOTE_ID) ?: return
         viewModel.openNoteById(noteId)
+    }
+
+    private fun launchVoiceInput(appendToCurrent: Boolean) {
+        voiceTargetAppend = appendToCurrent
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, if (appendToCurrent) "Dictar texto..." else "Dictar nueva nota...")
+        }
+        runCatching {
+            speechLauncher.launch(intent)
+        }.onFailure { err ->
+            Log.w(TAG, "Speech recognizer unavailable", err)
+            viewModel.postMessage("Este teléfono no tiene dictado por voz disponible.")
+        }
+    }
+
+    private fun isBiometricAvailable(): Boolean {
+        val manager = BiometricManager.from(this)
+        val result = manager.canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        )
+        return result == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun promptBiometricUnlock() {
+        if (!isBiometricAvailable()) {
+            unlockedState = true
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    unlockedState = true
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    Log.w(TAG, "Biometric auth error=$errorCode msg=$errString")
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Claridad Notes")
+            .setSubtitle("Confirma tu identidad para abrir tus notas")
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+            .build()
+        prompt.authenticate(info)
     }
 
     private fun writeBackupToUri(uri: Uri) {
@@ -256,6 +441,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }.onSuccess {
+                val now = System.currentTimeMillis()
+                prefs.lastBackupExportMs = now
+                lastBackupExportState = now
                 viewModel.postMessage("Copia de seguridad exportada correctamente.")
             }.onFailure { err ->
                 Log.w(TAG, "Backup export failed", err)
@@ -301,5 +489,31 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val TAG = "ClaridadMain"
         const val MAX_BACKUP_CHARS = 10_000_000
+    }
+}
+
+@androidx.compose.runtime.Composable
+private fun LockScreen(onUnlock: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ClaridadColors.Canvas),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(24.dp)
+        ) {
+            Text("Claridad Notes", color = ClaridadColors.Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text("Tus notas están bloqueadas.", color = ClaridadColors.InkMuted, fontSize = 13.sp)
+            Spacer(Modifier.height(6.dp))
+            Button(
+                onClick = onUnlock,
+                colors = ButtonDefaults.buttonColors(containerColor = ClaridadColors.Accent)
+            ) {
+                Text("Desbloquear", color = Color.White, fontSize = 14.sp)
+            }
+        }
     }
 }

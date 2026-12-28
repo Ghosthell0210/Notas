@@ -94,7 +94,7 @@ object ReminderEngine {
         zoneId: ZoneId = ZoneId.systemDefault()
     ): NoteEntity {
         val dueMs = note.reminderDueAtMs ?: return note
-        if (note.reminderCompleted || note.archived) return note
+        if (note.reminderCompleted || note.archived || note.deletedAtMs != null) return note
         if (firedOccurrenceMs != null && firedOccurrenceMs != dueMs && dueMs > nowMs) {
             return note
         }
@@ -127,7 +127,7 @@ object ReminderEngine {
         firedOccurrenceMs: Long?,
         nowMs: Long
     ): Boolean {
-        if (note == null || note.archived || note.reminderCompleted) return false
+        if (note == null || note.archived || note.deletedAtMs != null || note.reminderCompleted) return false
         val dueMs = note.reminderDueAtMs ?: return false
         if (firedOccurrenceMs != null && firedOccurrenceMs != dueMs && dueMs > nowMs) {
             return false
@@ -151,7 +151,7 @@ object ReminderEngine {
         firedOccurrenceMs: Long? = null,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): NoteEntity {
-        if (note.archived) return note
+        if (note.archived || note.deletedAtMs != null) return note
         val dueMs = note.reminderDueAtMs ?: return note
         val repeat = RepeatOption.fromValue(note.reminderRepeat)
         if (repeat == RepeatOption.NONE) {
@@ -275,7 +275,7 @@ object ReminderEngine {
             note
         }
 
-        if (note.archived || note.reminderCompleted) return note
+        if (note.archived || note.deletedAtMs != null || note.reminderCompleted) return note
         val repeat = RepeatOption.fromValue(note.reminderRepeat)
         if (repeat == RepeatOption.NONE) {
             return if (note.reminderAnchorAtMs != dueMs) {

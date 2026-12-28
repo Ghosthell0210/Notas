@@ -17,7 +17,7 @@ object ReminderScheduler {
 
     fun schedule(context: Context, note: NoteEntity) {
         val dueMs = note.reminderDueAtMs
-        if (dueMs == null || note.reminderCompleted || note.archived || dueMs <= System.currentTimeMillis()) {
+        if (dueMs == null || note.reminderCompleted || note.archived || note.deletedAtMs != null || dueMs <= System.currentTimeMillis()) {
             cancel(context, note.id)
             return
         }

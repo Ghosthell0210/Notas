@@ -34,6 +34,7 @@ data class BackupNote(
     val reminderAnchorAtMs: Long? = null,
     val reminderCompleted: Boolean = false,
     val reminderRepeat: String = "none",
+    val deletedAtMs: Long? = null,
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L
 )
@@ -162,6 +163,7 @@ object BackupManager {
             reminderAnchorAtMs = if (safeDue != null) (reminderAnchorAtMs ?: safeDue) else null,
             reminderCompleted = if (safeDue != null) reminderCompleted else false,
             reminderRepeat = if (safeDue != null) RepeatOption.fromValue(reminderRepeat).value else RepeatOption.NONE.value,
+            deletedAtMs = deletedAtMs?.takeIf { it > 0L },
             createdAtMs = createdAtMs,
             updatedAtMs = updatedAtMs
         )
@@ -210,6 +212,7 @@ object BackupManager {
             reminderAnchorAtMs = safeAnchor,
             reminderCompleted = if (safeDue != null) reminderCompleted else false,
             reminderRepeat = safeRepeat,
+            deletedAtMs = deletedAtMs?.takeIf { it > 0L },
             createdAtMs = safeCreated,
             updatedAtMs = safeUpdated
         )

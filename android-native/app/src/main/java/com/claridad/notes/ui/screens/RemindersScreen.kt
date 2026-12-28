@@ -47,7 +47,7 @@ fun RemindersScreen(
     val today = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), zone).toLocalDate()
 
     val (overdue, todayList, upcoming, completed) = remember(notes, today) {
-        val withRem = notes.filter { !it.archived && it.reminderDueAtMs != null }
+        val withRem = notes.filter { it.deletedAtMs == null && !it.archived && it.reminderDueAtMs != null }
             .sortedBy { it.reminderDueAtMs }
         val over = mutableListOf<NoteEntity>()
         val tod = mutableListOf<NoteEntity>()

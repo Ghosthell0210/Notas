@@ -40,11 +40,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.claridad.notes.data.local.NoteEntity
 import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.SemanticSearchMatch
+import com.claridad.notes.domain.AppPolicies
 import com.claridad.notes.ui.components.stripNoteCitationTokens
 import com.claridad.notes.ui.theme.ClaridadColors
 
@@ -55,6 +58,11 @@ private val starterPrompts = listOf(
     "¿Qué recordatorios tengo próximos?",
     "Dame ideas conectando mis notas",
     "¿Qué tareas siguen sin completar?"
+)
+
+private data class PendingTaskImport(
+    val tasks: List<String>,
+    val suggestedNoteId: String?
 )
 
 @Composable
@@ -70,11 +78,16 @@ fun AiChatScreen(
     onSemanticSearch: (String) -> Unit,
     onClearSearch: () -> Unit,
     onOpenNote: (NoteEntity) -> Unit,
-    onSaveReplyAsNote: (String) -> Unit
+    onSaveReplyAsNote: (String) -> Unit,
+    onAppendTasksToNote: (noteId: String, tasks: List<String>) -> Unit
 ) {
     var prompt by remember { mutableStateOf("") }
     var searchMode by remember { mutableStateOf(false) }
-    val noteMap = remember(notes) { notes.associateBy { it.id } }
+    var pendingImport by remember { mutableStateOf<PendingTaskImport?>(null) }
+
+    val activeNotes = remember(notes) { notes.filter { it.deletedAtMs == null && !it.archived } }
+    val noteMap = remember(activeNotes) { activeNotes.associateBy { it.id } }
+    val digest = remember(activeNotes) { AppPolicies.buildDailyDigest(activeNotes, System.currentTimeMillis()) }
 
     Column(
         modifier = Modifier
@@ -115,6 +128,37 @@ fun AiChatScreen(
             )
             Spacer(Modifier.height(8.dp))
         }
+
+        // Daily digest card (works offline for stats + on-demand AI priorities)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ClaridadColors.Surface, RoundedCornerShape(10.dp))
+                .border(1.dp, ClaridadColors.Line, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Resumen del día", color = ClaridadColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "${digest.overdueCount} venc. · ${digest.todayCount} hoy · ${digest.upcomingWeekCount} próx. 7d · ${digest.openTasksCount} tareas",
+                    color = ClaridadColors.InkMuted,
+                    fontSize = 11.sp
+                )
+            }
+            TextButton(
+                onClick = {
+                    searchMode = false
+                    onSendChat(digest.buildAiPrompt())
+                },
+                enabled = geminiConfigured && !chatBusy
+            ) {
+                Text("Prioridades IA", color = ClaridadColors.Accent, fontSize = 11.sp)
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { searchMode = false },
@@ -203,6 +247,9 @@ fun AiChatScreen(
                             .distinctBy { it.id }
                             .toList()
                     }
+                    val extractedTasks = remember(msg.text) {
+                        if (msg.isUser) emptyList() else AppPolicies.extractTasksFromText(msg.text)
+                    }
                     val displayText = if (msg.isUser) msg.text else stripNoteCitationTokens(msg.text)
 
                     Column(
@@ -242,8 +289,20 @@ fun AiChatScreen(
                             }
                         }
                         if (!msg.isUser) {
-                            TextButton(onClick = { onSaveReplyAsNote(msg.text) }) {
-                                Text("Guardar como nota", fontSize = 11.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = { onSaveReplyAsNote(msg.text) }) {
+                                    Text("Guardar como nota", fontSize = 11.sp)
+                                }
+                                if (extractedTasks.isNotEmpty() && activeNotes.isNotEmpty()) {
+                                    TextButton(onClick = {
+                                        pendingImport = PendingTaskImport(
+                                            tasks = extractedTasks,
+                                            suggestedNoteId = citedNotes.firstOrNull()?.id
+                                        )
+                                    }) {
+                                        Text("Añadir tareas (${extractedTasks.size})", color = ClaridadColors.Ok, fontSize = 11.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -285,6 +344,64 @@ fun AiChatScreen(
                     contentDescription = "Enviar",
                     tint = ClaridadColors.Accent
                 )
+            }
+        }
+    }
+
+    pendingImport?.let { imp ->
+        val ordered = remember(activeNotes, imp.suggestedNoteId) {
+            activeNotes.sortedByDescending { it.id == imp.suggestedNoteId }
+        }
+        Dialog(onDismissRequest = { pendingImport = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ClaridadColors.Surface, RoundedCornerShape(16.dp))
+                    .border(1.dp, ClaridadColors.Line, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Añadir ${imp.tasks.size} tarea(s) a una nota",
+                    color = ClaridadColors.Ink,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                LazyColumn(
+                    modifier = Modifier.height(220.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(ordered, key = { it.id }) { target ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ClaridadColors.SurfaceElevated, RoundedCornerShape(8.dp))
+                                .border(
+                                    1.dp,
+                                    if (target.id == imp.suggestedNoteId) ClaridadColors.Accent else ClaridadColors.Line,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    onAppendTasksToNote(target.id, imp.tasks)
+                                    pendingImport = null
+                                }
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                target.title.ifBlank { "Nota sin título" },
+                                color = ClaridadColors.Ink,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { pendingImport = null }) {
+                        Text("Cancelar", color = ClaridadColors.InkMuted)
+                    }
+                }
             }
         }
     }

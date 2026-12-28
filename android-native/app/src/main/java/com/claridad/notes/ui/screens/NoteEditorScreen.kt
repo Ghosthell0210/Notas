@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Unarchive
@@ -72,6 +73,7 @@ fun NoteEditorScreen(
     onBack: () -> Unit,
     onChange: ((NoteEntity) -> NoteEntity) -> Unit,
     onAnalyze: () -> Unit,
+    onStartDictation: () -> Unit,
     onQuickAction: (QuickAiAction) -> Unit,
     onToggleArchive: () -> Unit,
     onSetReminder: (dueAtMs: Long, repeatRaw: String) -> Unit,
@@ -149,6 +151,9 @@ fun NoteEditorScreen(
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Analizar IA", color = Color.White, fontSize = 12.sp)
+            }
+            IconButton(onClick = onStartDictation) {
+                Icon(Icons.Default.Mic, contentDescription = "Dictar", tint = ClaridadColors.Accent)
             }
             IconButton(onClick = { onChange { it.copy(pinned = !it.pinned) } }) {
                 Icon(

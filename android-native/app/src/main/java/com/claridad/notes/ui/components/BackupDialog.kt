@@ -34,7 +34,12 @@ import com.claridad.notes.ui.theme.ClaridadColors
 fun BackupDialog(
     totalNotes: Int,
     archivedNotes: Int,
+    trashedNotes: Int,
     pendingReminders: Int,
+    lastBackupExportMs: Long,
+    biometricAvailable: Boolean,
+    biometricEnabled: Boolean,
+    onToggleBiometric: (Boolean) -> Unit,
     geminiConfigured: Boolean,
     onExportBackup: () -> Unit,
     onImportBackup: (replaceAll: Boolean) -> Unit,
@@ -52,7 +57,7 @@ fun BackupDialog(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                "Copias de seguridad y datos",
+                "Ajustes y copias de seguridad",
                 color = ClaridadColors.Ink,
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold
@@ -73,7 +78,7 @@ fun BackupDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    "Notas guardadas: $totalNotes · Archivadas: $archivedNotes",
+                    "Notas: $totalNotes · Archivadas: $archivedNotes · Papelera: $trashedNotes",
                     color = ClaridadColors.Ink,
                     fontSize = 12.sp
                 )
@@ -83,9 +88,41 @@ fun BackupDialog(
                     fontSize = 12.sp
                 )
                 Text(
+                    if (lastBackupExportMs > 0L) "Última copia: ${formatNoteDate(lastBackupExportMs)}"
+                    else "Última copia: todavía no exportada",
+                    color = if (lastBackupExportMs > 0L) ClaridadColors.InkSecondary else ClaridadColors.Warn,
+                    fontSize = 12.sp
+                )
+                Text(
                     if (geminiConfigured) "IA de Gemini: configurada" else "IA de Gemini: sin GEMINI_API_KEY en el build",
                     color = if (geminiConfigured) ClaridadColors.Ok else ClaridadColors.Warn,
                     fontSize = 12.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        "Bloquear con huella o PIN",
+                        color = ClaridadColors.Ink,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (biometricAvailable) "Protege tus notas al abrir la app."
+                        else "Configura un PIN o huella en los ajustes del teléfono.",
+                        color = ClaridadColors.InkMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = biometricEnabled && biometricAvailable,
+                    enabled = biometricAvailable,
+                    onCheckedChange = onToggleBiometric
                 )
             }
 

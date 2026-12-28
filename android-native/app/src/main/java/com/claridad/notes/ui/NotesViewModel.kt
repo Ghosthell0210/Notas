@@ -12,6 +12,7 @@ import com.claridad.notes.data.model.AiAnalysisResult
 import com.claridad.notes.data.model.ChatMessage
 import com.claridad.notes.data.model.NoteTask
 import com.claridad.notes.data.model.QuickAiAction
+import com.claridad.notes.data.model.RepeatOption
 import com.claridad.notes.data.model.SemanticSearchMatch
 import com.claridad.notes.reminders.ReminderEngine
 import com.claridad.notes.ui.components.stripNoteCitationTokens
@@ -31,6 +32,12 @@ data class PreviewState(
     val result: AiAnalysisResult? = null
 )
 
+data class StatusNotice(
+    val message: String,
+    val undoLabel: String? = null,
+    val onUndo: (() -> Unit)? = null
+)
+
 class NotesViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = (application as ClaridadApp).repository
 
@@ -48,8 +55,8 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     private val _preview = MutableStateFlow(PreviewState())
     val preview: StateFlow<PreviewState> = _preview.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+    private val _notice = MutableStateFlow<StatusNotice?>(null)
+    val notice: StateFlow<StatusNotice?> = _notice.asStateFlow()
 
     private val _quickBusy = MutableStateFlow<QuickAiAction?>(null)
     val quickBusy: StateFlow<QuickAiAction?> = _quickBusy.asStateFlow()
@@ -67,37 +74,51 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     val chatBusy: StateFlow<Boolean> = _chatBusy.asStateFlow()
 
     init {
-        runStorageOp("seed") { repo.seedIfEmpty() }
+        runStorageOp("init") {
+            repo.purgeExpiredTrash()
+            repo.seedIfEmpty()
+        }
     }
 
     private fun runStorageOp(action: String, block: suspend () -> Unit) {
         viewModelScope.launch {
             runCatching { block() }.onFailure { err ->
                 Log.w(TAG, "Storage operation failed: $action", err)
-                _statusMessage.value = if (err is SQLiteFullException) {
-                    "Almacenamiento insuficiente en el teléfono. Libera espacio para guardar cambios."
-                } else {
-                    "No se pudo guardar el cambio: ${err.message ?: "error de almacenamiento"}"
-                }
+                _notice.value = StatusNotice(
+                    if (err is SQLiteFullException) {
+                        "Almacenamiento insuficiente en el teléfono. Libera espacio para guardar cambios."
+                    } else {
+                        "No se pudo guardar el cambio: ${err.message ?: "error de almacenamiento"}"
+                    }
+                )
             }
         }
     }
 
     fun clearStatus() {
-        _statusMessage.value = null
+        _notice.value = null
     }
 
     fun postMessage(msg: String) {
-        _statusMessage.value = msg
+        _notice.value = StatusNotice(msg)
     }
 
     fun openNote(note: NoteEntity) {
+        if (note.deletedAtMs != null) {
+            postMessage("Restaura la nota desde la Papelera para editarla.")
+            return
+        }
         _selectedNote.value = note
     }
 
     fun openNoteById(noteId: String) {
         runStorageOp("openById") {
-            repo.getById(noteId)?.let { _selectedNote.value = it }
+            val found = repo.getById(noteId) ?: return@runStorageOp
+            if (found.deletedAtMs != null) {
+                postMessage("Esta nota está en la Papelera.")
+            } else {
+                _selectedNote.value = found
+            }
         }
     }
 
@@ -120,6 +141,35 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         )
         _selectedNote.value = note
         runStorageOp("create") { repo.save(note) }
+    }
+
+    fun createNoteFromIncomingText(title: String, content: String, autoAnalyze: Boolean = false) {
+        val cleanContent = content.trim().take(20000)
+        if (cleanContent.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val note = NoteEntity(
+            id = "note-${UUID.randomUUID().toString().replace("-", "").take(16)}",
+            title = title.trim().take(160),
+            content = cleanContent,
+            category = "General",
+            createdAtMs = now,
+            updatedAtMs = now
+        )
+        _selectedNote.value = note
+        runStorageOp("createIncoming") { repo.save(note) }
+        if (autoAnalyze && geminiConfigured) {
+            analyzeCurrentNote()
+        }
+    }
+
+    fun appendDictatedText(spoken: String) {
+        val clean = spoken.trim()
+        if (clean.isEmpty()) return
+        updateDraft { current ->
+            val joined = if (current.content.isBlank()) clean else "${current.content.trimEnd()}\n$clean"
+            current.copy(content = joined.take(20000))
+        }
+        postMessage("Texto dictado añadido")
     }
 
     fun updateDraft(transform: (NoteEntity) -> NoteEntity) {
@@ -148,19 +198,58 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteNote(noteId: String) {
-        runStorageOp("delete") {
-            repo.delete(noteId)
+        runStorageOp("trash") {
+            repo.moveToTrash(noteId)
             if (_selectedNote.value?.id == noteId) _selectedNote.value = null
-            _statusMessage.value = "Nota eliminada"
+            _notice.value = StatusNotice(
+                message = "Nota movida a la papelera",
+                undoLabel = "Deshacer",
+                onUndo = { restoreFromTrash(noteId, silentIfMissing = true) }
+            )
+        }
+    }
+
+    fun restoreFromTrash(noteId: String, silentIfMissing: Boolean = false) {
+        runStorageOp("restore") {
+            val restored = repo.restoreFromTrash(noteId)
+            if (restored != null) {
+                postMessage("Nota restaurada")
+            } else if (!silentIfMissing) {
+                postMessage("No se encontró la nota en la papelera")
+            }
+        }
+    }
+
+    fun deletePermanently(noteId: String) {
+        runStorageOp("deletePerm") {
+            repo.deletePermanently(noteId)
+            if (_selectedNote.value?.id == noteId) _selectedNote.value = null
+            postMessage("Nota eliminada definitivamente")
+        }
+    }
+
+    fun emptyTrash() {
+        runStorageOp("emptyTrash") {
+            val removed = repo.emptyTrash()
+            postMessage(if (removed > 0) "Papelera vaciada ($removed)" else "La papelera ya está vacía")
         }
     }
 
     fun toggleArchive(note: NoteEntity) {
-        val updated = note.copy(archived = !note.archived, updatedAtMs = System.currentTimeMillis())
+        val nextArchived = !note.archived
+        val updated = note.copy(archived = nextArchived, updatedAtMs = System.currentTimeMillis())
         if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
         runStorageOp("archive") {
             repo.save(updated)
-            _statusMessage.value = if (updated.archived) "Nota archivada" else "Nota restaurada"
+            _notice.value = StatusNotice(
+                message = if (nextArchived) "Nota archivada" else "Nota restaurada",
+                undoLabel = "Deshacer",
+                onUndo = {
+                    val reverted = updated.copy(archived = !nextArchived, updatedAtMs = System.currentTimeMillis())
+                    if (_selectedNote.value?.id == reverted.id) _selectedNote.value = reverted
+                    runStorageOp("undoArchive") { repo.save(reverted) }
+                }
+            )
         }
     }
 
@@ -175,7 +264,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
             if (note.reminderRepeat != "none") {
-                _statusMessage.value = "Siguiente recordatorio programado"
+                postMessage("Siguiente recordatorio programado")
             }
         }
     }
@@ -185,7 +274,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             val updated = ReminderEngine.onSnoozeOneHour(note = note, nowMs = System.currentTimeMillis())
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
-            _statusMessage.value = "Recordatorio pospuesto 1 hora (horario original conservado)"
+            postMessage("Recordatorio pospuesto 1 hora (horario original conservado)")
         }
     }
 
@@ -194,7 +283,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             val updated = ReminderEngine.onSnoozeTomorrow(note = note, nowMs = System.currentTimeMillis())
             repo.save(updated)
             if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
-            _statusMessage.value = "Recordatorio pospuesto a mañana 09:00"
+            postMessage("Recordatorio pospuesto a mañana 09:00")
         }
     }
 
@@ -203,7 +292,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         if (note.content.isBlank()) return
         _preview.value = PreviewState(open = true, loading = true)
         viewModelScope.launch {
-            val categories = notes.value.filter { !it.archived }.map { it.category }.distinct()
+            val categories = notes.value.filter { !it.archived && it.deletedAtMs == null }.map { it.category }.distinct()
             runCatching {
                 repo.gemini.analyzeNote(note.title, note.content, categories)
             }.onSuccess { result ->
@@ -261,13 +350,15 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             if (detectedMs != null) {
-                ReminderEngine.setCustomReminder(withContent, detectedMs, withContent.reminderRepeat)
+                val detectedRepeat = RepeatOption.fromValue(result.detectedReminder.repeat)
+                val targetRepeat = if (detectedRepeat != RepeatOption.NONE) detectedRepeat.value else withContent.reminderRepeat
+                ReminderEngine.setCustomReminder(withContent, detectedMs, targetRepeat)
             } else {
                 withContent
             }
         }
         _preview.value = PreviewState()
-        _statusMessage.value = "Cambios de IA aplicados"
+        postMessage("Cambios de IA aplicados")
     }
 
     fun runQuickAction(action: QuickAiAction) {
@@ -304,10 +395,10 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                _statusMessage.value = "${action.label} completado"
+                postMessage("${action.label} completado")
             }.onFailure { err ->
                 Log.w(TAG, "AI quick action failed: $action", err)
-                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
+                postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _quickBusy.value = null
         }
@@ -318,15 +409,15 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         _searchBusy.value = true
         viewModelScope.launch {
             runCatching {
-                repo.gemini.semanticSearch(query, notes.value.filter { !it.archived })
+                repo.gemini.semanticSearch(query, notes.value.filter { !it.archived && it.deletedAtMs == null })
             }.onSuccess { matches ->
                 _semanticMatches.value = matches
                 if (matches.isEmpty()) {
-                    _statusMessage.value = "No se encontraron notas relacionadas."
+                    postMessage("No se encontraron notas relacionadas.")
                 }
             }.onFailure { err ->
                 Log.w(TAG, "AI semantic search failed", err)
-                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
+                postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _searchBusy.value = false
         }
@@ -353,7 +444,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }.onFailure { err ->
                 Log.w(TAG, "AI chat failed", err)
-                _statusMessage.value = GeminiResponseParser.mapNetworkError(err)
+                postMessage(GeminiResponseParser.mapNetworkError(err))
             }
             _chatBusy.value = false
         }
@@ -379,6 +470,30 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         runStorageOp("saveChatNote") { repo.save(note) }
     }
 
+    fun appendTasksToNote(noteId: String, incomingTasks: List<String>) {
+        if (incomingTasks.isEmpty()) return
+        runStorageOp("appendChatTasks") {
+            val target = repo.getById(noteId) ?: return@runStorageOp
+            val existing = target.tasks.map { it.text.trim().lowercase() }.toSet()
+            val added = incomingTasks
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it.lowercase() !in existing }
+                .distinctBy { it.lowercase() }
+                .map { NoteTask(UUID.randomUUID().toString(), it, false) }
+            if (added.isEmpty()) {
+                postMessage("Esas tareas ya estaban en la nota.")
+                return@runStorageOp
+            }
+            val updated = target.copy(
+                tasks = (target.tasks + added).take(30),
+                updatedAtMs = System.currentTimeMillis()
+            )
+            repo.save(updated)
+            if (_selectedNote.value?.id == updated.id) _selectedNote.value = updated
+            postMessage("${added.size} tarea(s) añadida(s) a «${updated.title.ifBlank { "Nota" }}»")
+        }
+    }
+
     suspend fun buildBackupJson(): String = repo.exportBackupJson()
 
     fun importBackupJson(rawJson: String, replaceAll: Boolean) {
@@ -387,18 +502,22 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 repo.importBackupJson(rawJson, replaceAll)
             }.onSuccess { summary ->
                 _selectedNote.value = null
-                _statusMessage.value = if (replaceAll) {
-                    "Copia restaurada: ${summary.importedOrUpdated} notas."
-                } else {
-                    "Copia importada: ${summary.importedOrUpdated} nuevas/actualizadas, ${summary.keptExisting} conservadas."
-                }
+                postMessage(
+                    if (replaceAll) {
+                        "Copia restaurada: ${summary.importedOrUpdated} notas."
+                    } else {
+                        "Copia importada: ${summary.importedOrUpdated} nuevas/actualizadas, ${summary.keptExisting} conservadas."
+                    }
+                )
             }.onFailure { err ->
                 Log.w(TAG, "Backup import failed", err)
-                _statusMessage.value = if (err is SQLiteFullException) {
-                    "Almacenamiento insuficiente para restaurar la copia."
-                } else {
-                    err.message ?: "No se pudo importar la copia de seguridad."
-                }
+                postMessage(
+                    if (err is SQLiteFullException) {
+                        "Almacenamiento insuficiente para restaurar la copia."
+                    } else {
+                        err.message ?: "No se pudo importar la copia de seguridad."
+                    }
+                )
             }
         }
     }

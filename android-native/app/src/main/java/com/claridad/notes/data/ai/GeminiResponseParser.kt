@@ -143,7 +143,7 @@ object GeminiResponseParser {
         zoneId: ZoneId = ZoneId.systemDefault(),
         maxNotes: Int = 60
     ): String {
-        val activeNotes = notes.filter { !it.archived }
+        val activeNotes = notes.filter { !it.archived && it.deletedAtMs == null }
         if (activeNotes.isEmpty()) {
             return "(No hay notas guardadas todavía.)"
         }

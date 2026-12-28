@@ -99,6 +99,7 @@ class GeminiClient {
             Fecha actual de referencia: $nowIso (zona horaria: $tz).
             $catHint
             Si el texto menciona una fecha u hora para recordar algo, calcula dueAt en formato ISO 8601 UTC aproximado respecto a $nowIso y pon hasReminder=true; si no, hasReminder=false y dueAt="".
+            Si además indica repetición (por ejemplo "todos los días", "cada semana", "cada mes"), pon repeat en "daily", "weekly" o "monthly"; en caso contrario pon "none".
         """.trimIndent()
 
         val schema = buildJsonObject {
@@ -140,11 +141,13 @@ class GeminiClient {
                         put("hasReminder", buildJsonObject { put("type", "boolean") })
                         put("dueAt", buildJsonObject { put("type", "string") })
                         put("reason", buildJsonObject { put("type", "string") })
+                        put("repeat", buildJsonObject { put("type", "string") })
                     })
                     put("required", buildJsonArray {
                         add(JsonPrimitive("hasReminder"))
                         add(JsonPrimitive("dueAt"))
                         add(JsonPrimitive("reason"))
+                        add(JsonPrimitive("repeat"))
                     })
                 })
             })
@@ -219,7 +222,7 @@ class GeminiClient {
     ): List<SemanticSearchMatch> {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty() || notes.isEmpty()) return emptyList()
-        val activeNotes = notes.filter { !it.archived }
+        val activeNotes = notes.filter { !it.archived && it.deletedAtMs == null }
         if (activeNotes.isEmpty()) return emptyList()
 
         val catalog = activeNotes.take(80).joinToString("\n---\n") { n ->

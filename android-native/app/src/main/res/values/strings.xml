@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Claridad Notes</string>
+    <string name="widget_description">Recordatorios pendientes y accesos rápidos a nota o voz.</string>
 </resources>

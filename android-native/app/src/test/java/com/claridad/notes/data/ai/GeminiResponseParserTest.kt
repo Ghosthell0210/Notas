@@ -169,4 +169,39 @@ class GeminiResponseParserTest {
         )
         assertEquals("Fallo concreto", GeminiResponseParser.mapNetworkError(IllegalStateException("Fallo concreto")))
     }
+
+    @Test
+    fun parseAnalysisResult_parsesDetectedReminderRepeatAndDefaultsToNone() {
+        val withRepeat = """
+            {
+              "detectedReminder": {
+                "hasReminder": true,
+                "dueAt": "2026-12-28T09:00:00Z",
+                "reason": "Cada semana",
+                "repeat": "weekly"
+              }
+            }
+        """.trimIndent()
+        assertEquals("weekly", GeminiResponseParser.parseAnalysisResult(withRepeat).detectedReminder.repeat)
+
+        val legacyWithoutRepeat = """
+            {
+              "detectedReminder": {
+                "hasReminder": true,
+                "dueAt": "2026-12-28T09:00:00Z",
+                "reason": "Una sola vez"
+              }
+            }
+        """.trimIndent()
+        assertEquals("none", GeminiResponseParser.parseAnalysisResult(legacyWithoutRepeat).detectedReminder.repeat)
+    }
+
+    @Test
+    fun buildChatNotesContext_excludesTrashedNotes() {
+        val trashed = NoteEntity(id = "t1", title = "Eliminada", content = "No incluir", deletedAtMs = 1_000L)
+        val active = NoteEntity(id = "a1", title = "Activa", content = "Sí incluir")
+        val ctx = GeminiResponseParser.buildChatNotesContext(listOf(trashed, active), zoneId = madrid)
+        assertTrue(!ctx.contains("Eliminada"))
+        assertTrue(ctx.contains("Activa"))
+    }
 }

@@ -19,7 +19,7 @@ interface NoteDao {
     @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): NoteEntity?
 
-    @Query("SELECT * FROM notes WHERE archived = 0 AND reminderDueAtMs IS NOT NULL AND reminderCompleted = 0")
+    @Query("SELECT * FROM notes WHERE deletedAtMs IS NULL AND archived = 0 AND reminderDueAtMs IS NOT NULL AND reminderCompleted = 0")
     suspend fun getPendingReminders(): List<NoteEntity>
 
     @Query("SELECT COUNT(*) FROM notes")
@@ -36,6 +36,12 @@ interface NoteDao {
 
     @Query("DELETE FROM notes WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM notes WHERE deletedAtMs IS NOT NULL AND deletedAtMs <= :cutoffMs")
+    suspend fun purgeTrashOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM notes WHERE deletedAtMs IS NOT NULL")
+    suspend fun emptyTrash(): Int
 
     @Query("DELETE FROM notes")
     suspend fun deleteAll()

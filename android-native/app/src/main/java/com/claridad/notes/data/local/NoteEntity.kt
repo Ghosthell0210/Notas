@@ -22,6 +22,7 @@ data class NoteEntity(
     val reminderAnchorAtMs: Long? = null,
     val reminderCompleted: Boolean = false,
     val reminderRepeat: String = "none",
+    val deletedAtMs: Long? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )

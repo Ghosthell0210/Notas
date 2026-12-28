@@ -390,4 +390,16 @@ class ReminderEngineTest {
         assertEquals(RepeatOption.NONE.value, cleared.reminderRepeat)
         assertFalse(cleared.reminderCompleted)
     }
+
+    @Test
+    fun trashedNote_isIgnoredAcrossEngineMethods() {
+        val due = zdtMs(2025, 5, 10, 9, 0)
+        val trashed = baseNote(dueMs = due, anchorMs = due, repeat = RepeatOption.DAILY)
+            .copy(deletedAtMs = due - 1_000L)
+
+        assertFalse(ReminderEngine.shouldNotifyForAlarm(trashed, firedOccurrenceMs = due, nowMs = due))
+        assertEquals(trashed, ReminderEngine.onReminderFired(trashed, nowMs = due + 1_000L, firedOccurrenceMs = due, zoneId = utc))
+        assertEquals(trashed, ReminderEngine.onComplete(trashed, nowMs = due + 1_000L, firedOccurrenceMs = due, zoneId = utc))
+        assertEquals(trashed, ReminderEngine.onBootReschedule(trashed, nowMs = due + 5 * 86_400_000L, zoneId = utc))
+    }
 }

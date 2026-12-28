@@ -19,7 +19,8 @@ data class SpellingFix(
 data class DetectedReminder(
     val hasReminder: Boolean = false,
     val dueAt: String = "",
-    val reason: String = ""
+    val reason: String = "",
+    val repeat: String = "none"
 )
 
 @Serializable

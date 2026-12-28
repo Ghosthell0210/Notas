@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
@@ -31,9 +32,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.claridad.notes.data.local.NoteEntity
 import com.claridad.notes.data.model.RepeatOption
+import com.claridad.notes.domain.AppPolicies
 import com.claridad.notes.ui.components.formatNoteDate
 import com.claridad.notes.ui.components.formatReminderSmart
 import com.claridad.notes.ui.theme.ClaridadColors
@@ -55,7 +59,8 @@ import com.claridad.notes.ui.theme.ClaridadColors
 private enum class ListViewMode(val label: String) {
     ALL("Todas"),
     PINNED("Fijadas"),
-    ARCHIVE("Archivo")
+    ARCHIVE("Archivo"),
+    TRASH("Papelera")
 }
 
 private enum class ContentFilter(val label: String) {
@@ -67,8 +72,14 @@ private enum class ContentFilter(val label: String) {
 @Composable
 fun NotesListScreen(
     notes: List<NoteEntity>,
+    showBackupReminder: Boolean,
+    onDismissBackupReminder: () -> Unit,
     onOpenNote: (NoteEntity) -> Unit,
     onCreateNote: () -> Unit,
+    onStartVoiceNote: () -> Unit,
+    onRestoreFromTrash: (String) -> Unit,
+    onDeletePermanently: (String) -> Unit,
+    onEmptyTrash: () -> Unit,
     onOpenBackup: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -76,9 +87,11 @@ fun NotesListScreen(
     var selectedCategory by remember { mutableStateOf<String?>(null) }
     var contentFilter by remember { mutableStateOf(ContentFilter.ALL) }
 
-    val activeNotes = remember(notes) { notes.filter { !it.archived } }
+    val nowMs = System.currentTimeMillis()
+    val activeNotes = remember(notes) { notes.filter { it.deletedAtMs == null && !it.archived } }
     val pinnedNotes = remember(activeNotes) { activeNotes.filter { it.pinned } }
-    val archivedNotes = remember(notes) { notes.filter { it.archived } }
+    val archivedNotes = remember(notes) { notes.filter { it.deletedAtMs == null && it.archived } }
+    val trashedNotes = remember(notes) { notes.filter { it.deletedAtMs != null }.sortedByDescending { it.deletedAtMs } }
     val categories = remember(activeNotes) {
         activeNotes.map { it.category }.filter { it.isNotBlank() }.distinct().sorted()
     }
@@ -90,16 +103,21 @@ fun NotesListScreen(
             ListViewMode.ALL -> activeNotes
             ListViewMode.PINNED -> pinnedNotes
             ListViewMode.ARCHIVE -> archivedNotes
+            ListViewMode.TRASH -> trashedNotes
         }
-        val byCategory = if (viewMode != ListViewMode.ARCHIVE && effectiveCategory != null) {
+        val byCategory = if (viewMode != ListViewMode.ARCHIVE && viewMode != ListViewMode.TRASH && effectiveCategory != null) {
             base.filter { it.category.equals(effectiveCategory, ignoreCase = true) }
         } else {
             base
         }
-        val byContent = when (contentFilter) {
-            ContentFilter.ALL -> byCategory
-            ContentFilter.REMINDERS -> byCategory.filter { it.reminderDueAtMs != null && !it.reminderCompleted }
-            ContentFilter.TASKS -> byCategory.filter { it.tasks.isNotEmpty() }
+        val byContent = if (viewMode == ListViewMode.TRASH) {
+            byCategory
+        } else {
+            when (contentFilter) {
+                ContentFilter.ALL -> byCategory
+                ContentFilter.REMINDERS -> byCategory.filter { it.reminderDueAtMs != null && !it.reminderCompleted }
+                ContentFilter.TASKS -> byCategory.filter { it.tasks.isNotEmpty() }
+            }
         }
         val q = searchQuery.trim().lowercase()
         val byQuery = if (q.isEmpty()) {
@@ -114,7 +132,11 @@ fun NotesListScreen(
                     n.tasks.any { it.text.lowercase().contains(q) }
             }
         }
-        byQuery.sortedWith(compareByDescending<NoteEntity> { it.pinned }.thenByDescending { it.updatedAtMs })
+        if (viewMode == ListViewMode.TRASH) {
+            byQuery.sortedByDescending { it.deletedAtMs ?: 0L }
+        } else {
+            byQuery.sortedWith(compareByDescending<NoteEntity> { it.pinned }.thenByDescending { it.updatedAtMs })
+        }
     }
 
     Column(
@@ -142,16 +164,55 @@ fun NotesListScreen(
                     fontSize = 12.sp
                 )
             }
+            IconButton(onClick = onStartVoiceNote) {
+                Icon(
+                    Icons.Default.Mic,
+                    contentDescription = "Dictar nueva nota",
+                    tint = ClaridadColors.Accent
+                )
+            }
             IconButton(onClick = onOpenBackup) {
                 Icon(
                     Icons.Default.Settings,
-                    contentDescription = "Copias de seguridad",
-                    tint = ClaridadColors.InkSecondary
+                    contentDescription = "Ajustes y copias de seguridad",
+                    tint = if (showBackupReminder) ClaridadColors.Warn else ClaridadColors.InkSecondary
                 )
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        if (showBackupReminder && viewMode != ListViewMode.TRASH) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ClaridadColors.SurfaceElevated, RoundedCornerShape(10.dp))
+                    .border(1.dp, ClaridadColors.Warn.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Haz una copia de seguridad",
+                        color = ClaridadColors.Warn,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Exporta un respaldo .json para proteger tus notas.",
+                        color = ClaridadColors.InkMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                TextButton(onClick = onOpenBackup) {
+                    Text("Exportar", color = ClaridadColors.Accent, fontSize = 11.sp)
+                }
+                IconButton(onClick = onDismissBackupReminder, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Ocultar aviso", tint = ClaridadColors.InkMuted, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         OutlinedTextField(
             value = searchQuery,
@@ -179,16 +240,17 @@ fun NotesListScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // View tabs: Todas / Fijadas / Archivo
+        // View tabs: Todas / Fijadas / Archivo / Papelera
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ListViewMode.entries.forEach { mode ->
                 val count = when (mode) {
                     ListViewMode.ALL -> activeNotes.size
                     ListViewMode.PINNED -> pinnedNotes.size
                     ListViewMode.ARCHIVE -> archivedNotes.size
+                    ListViewMode.TRASH -> trashedNotes.size
                 }
                 val selected = viewMode == mode
                 FilterTabChip(
@@ -196,53 +258,71 @@ fun NotesListScreen(
                     selected = selected,
                     onClick = {
                         viewMode = mode
-                        if (mode == ListViewMode.ARCHIVE) selectedCategory = null
+                        if (mode == ListViewMode.ARCHIVE || mode == ListViewMode.TRASH) selectedCategory = null
                     },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        // Segmented content filter: Todas / Recordatorios / Tareas
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            ContentFilter.entries.forEach { filter ->
-                SmallChoiceChip(
-                    label = filter.label,
-                    selected = contentFilter == filter,
-                    onClick = { contentFilter = filter }
+        if (viewMode == ListViewMode.TRASH) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Se eliminan automáticamente tras 30 días.",
+                    color = ClaridadColors.InkMuted,
+                    fontSize = 11.sp
                 )
+                if (trashedNotes.isNotEmpty()) {
+                    TextButton(onClick = onEmptyTrash) {
+                        Text("Vaciar papelera", color = ClaridadColors.Danger, fontSize = 11.sp)
+                    }
+                }
             }
-        }
-
-        if (viewMode != ListViewMode.ARCHIVE && categories.isNotEmpty()) {
+        } else {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                SmallChoiceChip(
-                    label = "Todas las categorías",
-                    selected = effectiveCategory == null,
-                    onClick = { selectedCategory = null }
-                )
-                categories.forEach { category ->
+                ContentFilter.entries.forEach { filter ->
                     SmallChoiceChip(
-                        label = category,
-                        selected = effectiveCategory == category,
-                        onClick = {
-                            selectedCategory = if (effectiveCategory == category) null else category
-                        }
+                        label = filter.label,
+                        selected = contentFilter == filter,
+                        onClick = { contentFilter = filter }
                     )
+                }
+            }
+
+            if (viewMode != ListViewMode.ARCHIVE && categories.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SmallChoiceChip(
+                        label = "Todas las categorías",
+                        selected = effectiveCategory == null,
+                        onClick = { selectedCategory = null }
+                    )
+                    categories.forEach { category ->
+                        SmallChoiceChip(
+                            label = category,
+                            selected = effectiveCategory == category,
+                            onClick = {
+                                selectedCategory = if (effectiveCategory == category) null else category
+                            }
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         if (filtered.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -258,18 +338,27 @@ fun NotesListScreen(
                             "No hay notas archivadas."
                         viewMode == ListViewMode.PINNED ->
                             "No hay notas fijadas."
+                        viewMode == ListViewMode.TRASH ->
+                            "La papelera está vacía."
                         else ->
                             "No hay notas que coincidan con el filtro."
                     }
                     Text(emptyMsg, color = ClaridadColors.InkMuted, fontSize = 14.sp)
                     if (viewMode == ListViewMode.ALL && searchQuery.isBlank() && contentFilter == ContentFilter.ALL) {
-                        Button(
-                            onClick = onCreateNote,
-                            colors = ButtonDefaults.buttonColors(containerColor = ClaridadColors.Accent)
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Crear primera nota", color = Color.White, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onCreateNote,
+                                colors = ButtonDefaults.buttonColors(containerColor = ClaridadColors.Accent)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Crear nota", color = Color.White, fontSize = 13.sp)
+                            }
+                            OutlinedButton(onClick = onStartVoiceNote) {
+                                Icon(Icons.Default.Mic, contentDescription = null, tint = ClaridadColors.Accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Dictar", color = ClaridadColors.Ink, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
@@ -277,9 +366,67 @@ fun NotesListScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(filtered, key = { it.id }) { note ->
-                    NoteCard(note = note, onClick = { onOpenNote(note) })
+                    if (viewMode == ListViewMode.TRASH) {
+                        TrashNoteCard(
+                            note = note,
+                            daysLeft = AppPolicies.daysLeftInTrash(note, nowMs),
+                            onRestore = { onRestoreFromTrash(note.id) },
+                            onDeleteForever = { onDeletePermanently(note.id) }
+                        )
+                    } else {
+                        NoteCard(note = note, onClick = { onOpenNote(note) })
+                    }
                 }
                 item { Spacer(Modifier.height(84.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrashNoteCard(
+    note: NoteEntity,
+    daysLeft: Int,
+    onRestore: () -> Unit,
+    onDeleteForever: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ClaridadColors.Surface, RoundedCornerShape(12.dp))
+            .border(1.dp, ClaridadColors.Line, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            note.title.ifBlank { "Nota sin título" },
+            color = ClaridadColors.InkSecondary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        val preview = note.summary.ifBlank { note.content }
+        if (preview.isNotBlank()) {
+            Text(
+                preview,
+                color = ClaridadColors.InkMuted,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            if (daysLeft <= 1) "Se eliminará pronto" else "Quedan $daysLeft días antes del borrado definitivo",
+            color = ClaridadColors.Warn,
+            fontSize = 11.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onRestore) {
+                Text("Restaurar", color = ClaridadColors.Ok, fontSize = 12.sp)
+            }
+            TextButton(onClick = onDeleteForever) {
+                Text("Borrar ahora", color = ClaridadColors.Danger, fontSize = 12.sp)
             }
         }
     }
@@ -419,13 +566,13 @@ private fun FilterTabChip(
                 RoundedCornerShape(8.dp)
             )
             .clickable(onClick = onClick)
-            .padding(vertical = 8.dp, horizontal = 6.dp),
+            .padding(vertical = 8.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
             color = if (selected) ClaridadColors.Ink else ClaridadColors.InkMuted,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis

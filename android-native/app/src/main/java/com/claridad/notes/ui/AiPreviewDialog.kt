@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.claridad.notes.data.model.RepeatOption
 import com.claridad.notes.ui.components.formatIsoReminderSmart
 import com.claridad.notes.ui.theme.ClaridadColors
 
@@ -222,10 +223,12 @@ fun AiPreviewDialog(
                             )
                         }
                         if (hasReminder) {
+                            val detectedRepeat = RepeatOption.fromValue(res.detectedReminder.repeat)
+                            val repeatHint = if (detectedRepeat != RepeatOption.NONE) " · ${detectedRepeat.label}" else ""
                             PreviewCheckRow(
                                 checked = applyReminder,
                                 label = "Recordatorio detectado",
-                                body = formatIsoReminderSmart(res.detectedReminder.dueAt),
+                                body = formatIsoReminderSmart(res.detectedReminder.dueAt) + repeatHint,
                                 subHint = res.detectedReminder.reason.takeIf { it.isNotBlank() },
                                 borderColor = ClaridadColors.Warn.copy(alpha = 0.5f),
                                 onToggle = { applyReminder = !applyReminder }
