@@ -31,11 +31,12 @@ jobs:
           gradle-version: '8.10.2'
 
       - name: Inyectar google-services.json (opcional)
-        if: ${{ secrets.GOOGLE_SERVICES_JSON_B64 != '' }}
         env:
           GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
         run: |
-          echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android-native/app/google-services.json
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android-native/app/google-services.json
+          fi
 
       - name: Compilar APK Debug Nativo
         working-directory: android-native
