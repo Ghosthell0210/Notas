@@ -47,6 +47,8 @@ fun BackupDialog(
     biometricEnabled: Boolean,
     onToggleBiometric: (Boolean) -> Unit,
     geminiConfigured: Boolean,
+    exactAlarmsEnabled: Boolean,
+    onOpenExactAlarmSettings: () -> Unit,
     logStats: LogStats,
     recentLogLines: List<String>,
     onShareLog: () -> Unit,
@@ -115,6 +117,24 @@ fun BackupDialog(
                     color = if (geminiConfigured) ClaridadColors.Ok else ClaridadColors.Warn,
                     fontSize = 12.sp
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (exactAlarmsEnabled) "Alarmas exactas: activadas"
+                        else "Alarmas exactas: desactivadas (pueden retrasarse)",
+                        color = if (exactAlarmsEnabled) ClaridadColors.Ok else ClaridadColors.Warn,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!exactAlarmsEnabled) {
+                        TextButton(onClick = onOpenExactAlarmSettings) {
+                            Text("Activar", color = ClaridadColors.Accent, fontSize = 11.sp)
+                        }
+                    }
+                }
             }
 
             Row(

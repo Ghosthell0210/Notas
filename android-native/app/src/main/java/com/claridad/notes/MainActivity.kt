@@ -2,6 +2,7 @@ package com.claridad.notes
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlarmManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,6 +11,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -93,6 +95,7 @@ class MainActivity : FragmentActivity() {
     private var backupDismissedUntilState by mutableLongStateOf(0L)
     private var biometricEnabledState by mutableStateOf(false)
     private var unlockedState by mutableStateOf(true)
+    private var exactAlarmsEnabledState by mutableStateOf(true)
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -103,7 +106,8 @@ class MainActivity : FragmentActivity() {
     private val speechLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        AppLogger.i(TAG, "speechLauncher resultCode=${result.resultCode} append=$voiceTargetAppend")
+        val extraKeys = result.data?.extras?.keySet()?.sorted()?.joinToString(",").orEmpty()
+        AppLogger.i(TAG, "speechLauncher resultCode=${result.resultCode} append=$voiceTargetAppend extraKeys=[$extraKeys]")
         if (result.resultCode == Activity.RESULT_OK) {
             val spoken = result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
@@ -154,7 +158,8 @@ class MainActivity : FragmentActivity() {
         backupDismissedUntilState = prefs.backupReminderDismissedUntilMs
         biometricEnabledState = prefs.biometricLockEnabled
         unlockedState = !(biometricEnabledState && isBiometricAvailable())
-        AppLogger.i(TAG, "onCreate savedInstance=${savedInstanceState != null} action=${intent?.action} biometricEnabled=$biometricEnabledState unlocked=$unlockedState")
+        exactAlarmsEnabledState = canScheduleExactAlarms()
+        AppLogger.i(TAG, "onCreate savedInstance=${savedInstanceState != null} action=${intent?.action} biometricEnabled=$biometricEnabledState unlocked=$unlockedState exactAlarms=$exactAlarmsEnabledState")
 
         requestNotificationPermissionIfNeeded()
         if (unlockedState) {
@@ -348,6 +353,8 @@ class MainActivity : FragmentActivity() {
                                 )
                             },
                             geminiConfigured = viewModel.geminiConfigured,
+                            exactAlarmsEnabled = exactAlarmsEnabledState,
+                            onOpenExactAlarmSettings = { openExactAlarmSettings() },
                             logStats = logStats,
                             recentLogLines = recentLogs,
                             onShareLog = { shareDiagnosticLog() },
@@ -377,6 +384,16 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        exactAlarmsEnabledState = canScheduleExactAlarms()
+    }
+
+    override fun onStop() {
+        viewModel.flushPendingDraft()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -602,6 +619,27 @@ class MainActivity : FragmentActivity() {
                 AppLogger.e(TAG, "Backup import read failed", err)
                 viewModel.postMessage("No se pudo leer la copia: ${err.message ?: "error inesperado"}")
             }
+        }
+    }
+
+    private fun canScheduleExactAlarms(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return runCatching {
+            (getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
+        }.getOrDefault(false)
+    }
+
+    private fun openExactAlarmSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        AppLogger.i(TAG, "Opening exact alarm settings")
+        runCatching {
+            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        }.onFailure { err ->
+            AppLogger.w(TAG, "Could not open exact alarm settings", err)
+            viewModel.postMessage("No se pudo abrir los ajustes de alarmas exactas.")
         }
     }
 

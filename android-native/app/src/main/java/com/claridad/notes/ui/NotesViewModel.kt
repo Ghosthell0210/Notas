@@ -16,6 +16,8 @@ import com.claridad.notes.data.model.RepeatOption
 import com.claridad.notes.data.model.SemanticSearchMatch
 import com.claridad.notes.reminders.ReminderEngine
 import com.claridad.notes.ui.components.stripNoteCitationTokens
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -73,6 +75,10 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     private val _chatBusy = MutableStateFlow(false)
     val chatBusy: StateFlow<Boolean> = _chatBusy.asStateFlow()
 
+    private var draftSaveJob: Job? = null
+    private var pendingDraftNote: NoteEntity? = null
+    private var previewTargetNoteId: String? = null
+
     init {
         runStorageOp("init") {
             repo.purgeExpiredTrash()
@@ -108,10 +114,12 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("Restaura la nota desde la Papelera para editarla.")
             return
         }
+        flushPendingDraft()
         _selectedNote.value = note
     }
 
     fun openNoteById(noteId: String) {
+        flushPendingDraft()
         runStorageOp("openById") {
             val found = repo.getById(noteId) ?: return@runStorageOp
             if (found.deletedAtMs != null) {
@@ -123,7 +131,23 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeEditor() {
+        flushPendingDraft()
         _selectedNote.value = null
+    }
+
+    fun flushPendingDraft() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        val pending = pendingDraftNote ?: return
+        pendingDraftNote = null
+        runStorageOp("flushDraft") { repo.save(pending) }
+    }
+
+    override fun onCleared() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        pendingDraftNote = null
+        super.onCleared()
     }
 
     fun createNewNote(withReminderInOneHour: Boolean = false) {
@@ -174,31 +198,79 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDraft(transform: (NoteEntity) -> NoteEntity) {
+        saveDraft(transform = transform, immediate = false)
+    }
+
+    private fun saveDraft(transform: (NoteEntity) -> NoteEntity, immediate: Boolean) {
         val current = _selectedNote.value ?: return
         val updated = transform(current).copy(updatedAtMs = System.currentTimeMillis())
         _selectedNote.value = updated
-        runStorageOp("update") { repo.save(updated) }
-    }
-
-    fun setReminder(dueAtMs: Long, repeatRaw: String) {
-        updateDraft { ReminderEngine.setCustomReminder(it, dueAtMs, repeatRaw) }
-    }
-
-    fun setReminderRepeat(repeatRaw: String) {
-        updateDraft { current ->
-            val due = current.reminderDueAtMs ?: return@updateDraft current
-            current.copy(
-                reminderRepeat = repeatRaw,
-                reminderAnchorAtMs = current.reminderAnchorAtMs ?: due
-            )
+        if (immediate) {
+            draftSaveJob?.cancel()
+            draftSaveJob = null
+            pendingDraftNote = null
+            runStorageOp("update") { repo.save(updated) }
+        } else {
+            pendingDraftNote = updated
+            draftSaveJob?.cancel()
+            draftSaveJob = viewModelScope.launch {
+                delay(DRAFT_SAVE_DEBOUNCE_MS)
+                val toSave = pendingDraftNote ?: return@launch
+                pendingDraftNote = null
+                runCatching { repo.save(toSave) }.onFailure { err ->
+                    AppLogger.e(TAG, "Storage operation failed: debouncedUpdate", err)
+                    _notice.value = StatusNotice(
+                        if (err is SQLiteFullException) {
+                            "Almacenamiento insuficiente en el teléfono. Libera espacio para guardar cambios."
+                        } else {
+                            "No se pudo guardar el cambio: ${err.message ?: "error de almacenamiento"}"
+                        }
+                    )
+                }
+            }
         }
     }
 
+    private fun updateNoteById(targetId: String, transform: (NoteEntity) -> NoteEntity) {
+        val currentSelected = _selectedNote.value
+        if (currentSelected != null && currentSelected.id == targetId) {
+            saveDraft(transform = transform, immediate = true)
+            return
+        }
+        runStorageOp("updateById") {
+            val existing = repo.getById(targetId) ?: return@runStorageOp
+            val updated = transform(existing).copy(updatedAtMs = System.currentTimeMillis())
+            repo.save(updated)
+        }
+    }
+
+    fun setReminder(dueAtMs: Long, repeatRaw: String) {
+        saveDraft(transform = { ReminderEngine.setCustomReminder(it, dueAtMs, repeatRaw) }, immediate = true)
+    }
+
+    fun setReminderRepeat(repeatRaw: String) {
+        saveDraft(
+            transform = { current ->
+                val due = current.reminderDueAtMs ?: return@saveDraft current
+                current.copy(
+                    reminderRepeat = repeatRaw,
+                    reminderAnchorAtMs = current.reminderAnchorAtMs ?: due
+                )
+            },
+            immediate = true
+        )
+    }
+
     fun clearReminder() {
-        updateDraft { ReminderEngine.clearReminder(it) }
+        saveDraft(transform = { ReminderEngine.clearReminder(it) }, immediate = true)
     }
 
     fun deleteNote(noteId: String) {
+        if (pendingDraftNote?.id == noteId) {
+            draftSaveJob?.cancel()
+            draftSaveJob = null
+            pendingDraftNote = null
+        }
         runStorageOp("trash") {
             repo.moveToTrash(noteId)
             if (_selectedNote.value?.id == noteId) _selectedNote.value = null
@@ -237,6 +309,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleArchive(note: NoteEntity) {
+        flushPendingDraft()
         val nextArchived = !note.archived
         val updated = note.copy(archived = nextArchived, updatedAtMs = System.currentTimeMillis())
         if (_selectedNote.value?.id == note.id) _selectedNote.value = updated
@@ -291,6 +364,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     fun analyzeCurrentNote() {
         val note = _selectedNote.value ?: return
         if (note.content.isBlank()) return
+        previewTargetNoteId = note.id
         _preview.value = PreviewState(open = true, loading = true)
         viewModelScope.launch {
             val categories = notes.value.filter { !it.archived && it.deletedAtMs == null }.map { it.category }.distinct()
@@ -311,6 +385,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissPreview() {
+        previewTargetNoteId = null
         _preview.value = PreviewState()
     }
 
@@ -324,7 +399,8 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
         applyReminder: Boolean
     ) {
         val result = _preview.value.result ?: return
-        updateDraft { note ->
+        val targetId = previewTargetNoteId ?: _selectedNote.value?.id ?: return
+        updateNoteById(targetId) { note ->
             val mergedTasks = if (applyTasks && result.tasks.isNotEmpty()) {
                 val existing = note.tasks.map { it.text.trim().lowercase() }.toSet()
                 val added = result.tasks
@@ -359,6 +435,7 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
                 withContent
             }
         }
+        previewTargetNoteId = null
         _preview.value = PreviewState()
         postMessage("Cambios de IA aplicados")
     }
@@ -366,12 +443,13 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     fun runQuickAction(action: QuickAiAction) {
         val note = _selectedNote.value ?: return
         if (note.content.isBlank() || _quickBusy.value != null) return
+        val targetId = note.id
         _quickBusy.value = action
         viewModelScope.launch {
             runCatching {
                 repo.gemini.quickAction(action, note.title, note.content)
             }.onSuccess { res ->
-                updateDraft { current ->
+                updateNoteById(targetId) { current ->
                     when (action) {
                         QuickAiAction.FIX_SPELLING, QuickAiAction.STRUCTURE -> current.copy(
                             originalContent = current.originalContent ?: current.content,
@@ -527,5 +605,6 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val TAG = "ClaridadVM"
+        const val DRAFT_SAVE_DEBOUNCE_MS = 400L
     }
 }

@@ -70,11 +70,14 @@ export default function App() {
   const [calendarNoteToSend, setCalendarNoteToSend] = useState<Note | null>(null);
   const [calendarSending, setCalendarSending] = useState(false);
 
-  const [notes, setNotes] = useState<Note[]>(() => loadLocalNotes());
-  const [selectedId, setSelectedId] = useState<string | null>(() => {
-    const initial = loadLocalNotes();
-    return initial[0]?.id ?? null;
-  });
+  const initialLocalRef = useRef<Note[] | null>(null);
+  if (initialLocalRef.current === null) {
+    initialLocalRef.current = loadLocalNotes();
+  }
+  const [notes, setNotes] = useState<Note[]>(() => initialLocalRef.current || []);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    () => initialLocalRef.current?.[0]?.id ?? null
+  );
   const [mobileShowEditor, setMobileShowEditor] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -324,29 +327,28 @@ export default function App() {
 
   const updateNote = useCallback(
     (noteId: string, patch: Partial<Note>, immediateCloud = false) => {
-      let nextNote: Note | null = null;
-      setNotes((prev) =>
-        prev.map((n) => {
-          if (n.id !== noteId) return n;
-          nextNote = sanitizeNote(
-            { ...n, ...patch, updatedAt: new Date().toISOString() },
-            user ? user.uid : 'local'
-          );
-          return nextNote;
-        })
+      const current = notesRef.current.find((n) => n.id === noteId);
+      if (!current) return;
+      const nextNote = sanitizeNote(
+        { ...current, ...patch, updatedAt: new Date().toISOString() },
+        user ? user.uid : 'local'
       );
-      if (nextNote) {
-        if (immediateCloud && user) {
-          setSaveStatus('saving');
-          void saveCloudNote(user.uid, nextNote)
-            .then(() => setSaveStatus('saved'))
-            .catch((err) => {
-              console.error(err);
-              setSaveStatus('error');
-            });
-        } else {
-          scheduleCloudSave(nextNote);
+      setNotes((prev) => prev.map((n) => (n.id === noteId ? nextNote : n)));
+      if (immediateCloud && user) {
+        const pending = pendingWritesRef.current.get(noteId);
+        if (pending) {
+          clearTimeout(pending);
+          pendingWritesRef.current.delete(noteId);
         }
+        setSaveStatus('saving');
+        void saveCloudNote(user.uid, nextNote, 'update')
+          .then(() => setSaveStatus('saved'))
+          .catch((err) => {
+            console.error(err);
+            setSaveStatus('error');
+          });
+      } else {
+        scheduleCloudSave(nextNote);
       }
     },
     [user, scheduleCloudSave]
@@ -389,7 +391,7 @@ export default function App() {
       }
       setMobileShowEditor(true);
       if (user) {
-        void saveCloudNote(user.uid, newNote).catch((err) => {
+        void saveCloudNote(user.uid, newNote, 'create').catch((err) => {
           console.error(err);
           notify('No se pudo crear la nota en la nube.', 'error');
         });
@@ -405,13 +407,11 @@ export default function App() {
         clearTimeout(timer);
         pendingWritesRef.current.delete(id);
       }
-      setNotes((prev) => {
-        const next = prev.filter((n) => n.id !== id);
-        if (selectedId === id) {
-          setSelectedId(next[0]?.id ?? null);
-        }
-        return next;
-      });
+      const remaining = notesRef.current.filter((n) => n.id !== id);
+      setNotes(remaining);
+      if (selectedId === id) {
+        setSelectedId(remaining[0]?.id ?? null);
+      }
       setMobileShowEditor(false);
       if (user) {
         try {
@@ -501,18 +501,23 @@ export default function App() {
   const handleQuickAction = useCallback(
     async (action: QuickAiAction) => {
       if (!selectedNote || !selectedNote.content.trim()) return;
+      const targetId = selectedNote.id;
+      const sourceTitle = selectedNote.title;
+      const sourceContent = selectedNote.content;
       setQuickAiLoading(action);
       try {
         const result = await runQuickAiAction({
           action,
-          title: selectedNote.title,
-          content: selectedNote.content,
+          title: sourceTitle,
+          content: sourceContent,
         });
+        const latest = notesRef.current.find((n) => n.id === targetId);
+        if (!latest) return;
         const patch: Partial<Note> = { aiEnhanced: true };
         if (action === 'fix_spelling' || action === 'structure') {
           if (result.formattedContent) {
-            if (!selectedNote.originalContent) {
-              patch.originalContent = selectedNote.content;
+            if (!latest.originalContent) {
+              patch.originalContent = latest.content;
             }
             patch.content = result.formattedContent;
           }
@@ -529,14 +534,15 @@ export default function App() {
           patch.ideas = result.ideas;
           notify('Nuevas ideas añadidas a la nota.', 'ok');
         } else if (action === 'extract_tasks' && result.tasks?.length) {
-          const existing = new Set(selectedNote.tasks.map((t) => t.text.toLowerCase()));
+          const existing = new Set(latest.tasks.map((t) => t.text.toLowerCase().trim()));
           const added = result.tasks
-            .filter((t) => !existing.has(t.toLowerCase()))
+            .map((t) => t.trim())
+            .filter((t) => t && !existing.has(t.toLowerCase()))
             .map((t) => ({ id: createSafeId('task'), text: t, done: false }));
-          patch.tasks = [...selectedNote.tasks, ...added];
+          patch.tasks = [...latest.tasks, ...added];
           notify(`${added.length} tareas añadidas.`, 'ok');
         }
-        updateNote(selectedNote.id, patch, true);
+        updateNote(targetId, patch, true);
       } catch (err) {
         notify(
           err instanceof Error ? err.message : 'No se pudo ejecutar la acción de IA.',

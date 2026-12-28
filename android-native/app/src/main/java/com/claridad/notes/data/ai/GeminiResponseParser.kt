@@ -170,4 +170,16 @@ object GeminiResponseParser {
             "[ID:${n.id}] \"${n.title.ifBlank { "Sin título" }}\" (${n.category})\n${n.content.take(750)}$tasksText$remText"
         }
     }
+
+    /**
+     * Returns true when a failed Gemini HTTP status is transient and worth retrying on a faster fallback model.
+     */
+    fun shouldRetryHttpStatus(code: Int): Boolean =
+        code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+
+    /**
+     * Returns true when a thrown exception represents a timeout worth retrying on a faster fallback model.
+     */
+    fun shouldRetryThrowable(err: Throwable): Boolean =
+        err is java.net.SocketTimeoutException || err.cause is java.net.SocketTimeoutException
 }

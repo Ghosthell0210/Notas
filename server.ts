@@ -11,6 +11,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL = 'gemini-helium';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const RETRY_BACKOFF_MS = 450;
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -67,6 +69,42 @@ const chatSchema = z.object({
   currentDateIso: z.string().max(64).optional(),
 });
 
+function shouldRetryGeminiError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('429') ||
+    raw.includes('500') ||
+    raw.includes('502') ||
+    raw.includes('503') ||
+    raw.includes('504') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    raw.includes('DEADLINE_EXCEEDED') ||
+    raw.toLowerCase().includes('high demand') ||
+    raw.toLowerCase().includes('timeout')
+  );
+}
+
+async function withModelFallback<T>(run: (model: string) => Promise<T>): Promise<T> {
+  const models = [MODEL, FALLBACK_MODEL];
+  let lastErr: unknown;
+  for (let i = 0; i < models.length; i++) {
+    try {
+      return await run(models[i]);
+    } catch (err) {
+      lastErr = err;
+      const hasNext = i < models.length - 1;
+      if (hasNext && shouldRetryGeminiError(err)) {
+        console.warn(`[ai] ${models[i]} failed transiently; retrying with ${models[i + 1]}`);
+        await new Promise((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   if (!process.env.GEMINI_API_KEY) {
@@ -85,6 +123,18 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
     return {
       status: 429,
       message: 'Se alcanzó el límite de cuota de la API de Gemini. Intenta nuevamente en unos segundos.',
+    };
+  }
+  if (raw.includes('UNAVAILABLE') || raw.includes('503') || raw.toLowerCase().includes('high demand')) {
+    return {
+      status: 503,
+      message: 'El servicio de IA está con alta demanda en este momento. Intenta nuevamente en unos segundos.',
+    };
+  }
+  if (raw.includes('DEADLINE_EXCEEDED') || raw.includes('504') || raw.toLowerCase().includes('timeout')) {
+    return {
+      status: 504,
+      message: 'La solicitud a la IA tardó demasiado en responder. Intenta nuevamente.',
     };
   }
   return {
@@ -128,12 +178,13 @@ Reglas:
 - Si el texto menciona una fecha, hora o plazo (ej: "mañana a las 10", "el viernes", "el 15 de mayo"), calcula dueAt en formato ISO 8601 UTC aproximado respecto a ${refDate} y rellena detectedReminder. Si NO hay ninguna fecha/hora, pon detectedReminder.hasReminder = false y dueAt = "".`;
 
   try {
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      system_instruction: systemInstruction,
-      input: `Título actual: ${title || '(sin título)'}\n\nTexto de la nota:\n${content}`,
-      store: false,
-      generation_config: { thinking_level: 'low' },
+    const interaction = await withModelFallback((model) =>
+      ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input: `Título actual: ${title || '(sin título)'}\n\nTexto de la nota:\n${content}`,
+        store: false,
+        generation_config: { thinking_level: 'minimal' },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -194,7 +245,8 @@ Reglas:
           ],
         },
       },
-    });
+    })
+    );
 
     const result = safeParseJson(interaction.output_text, null);
     if (!result) {
@@ -231,13 +283,14 @@ app.post('/api/ai/quick-action', async (req, res) => {
   };
 
   try {
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      system_instruction:
-        `Eres el asistente de edición de Claridad Notes. Responde siempre en español y devuelve JSON válido. Tarea específica: ${actionPrompts[action]}`,
-      input: `Título: ${title || '(sin título)'}\n\nContenido:\n${content}`,
-      store: false,
-      generation_config: { thinking_level: 'low' },
+    const interaction = await withModelFallback((model) =>
+      ai.interactions.create({
+        model,
+        system_instruction:
+          `Eres el asistente de edición de Claridad Notes. Responde siempre en español y devuelve JSON válido. Tarea específica: ${actionPrompts[action]}`,
+        input: `Título: ${title || '(sin título)'}\n\nContenido:\n${content}`,
+        store: false,
+        generation_config: { thinking_level: 'minimal' },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -263,7 +316,8 @@ app.post('/api/ai/quick-action', async (req, res) => {
           required: ['formattedContent', 'summary', 'ideas', 'tasks', 'spellingFixes'],
         },
       },
-    });
+    })
+    );
 
     const result = safeParseJson<Record<string, unknown> | null>(interaction.output_text, null);
     if (!result) {
@@ -299,13 +353,14 @@ app.post('/api/ai/semantic-search', async (req, res) => {
     .join('\n---\n');
 
   try {
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      system_instruction:
-        'Eres el motor de búsqueda semántica de Claridad Notes. Analiza la intención de la consulta en español y devuelve únicamente los IDs de las notas realmente relevantes, ordenados de mayor a menor relevancia, junto a una razón breve de 1 línea en español.',
-      input: `Consulta del usuario: "${query}"\n\nNotas disponibles:\n${catalog}`,
-      store: false,
-      generation_config: { thinking_level: 'low' },
+    const interaction = await withModelFallback((model) =>
+      ai.interactions.create({
+        model,
+        system_instruction:
+          'Eres el motor de búsqueda semántica de Claridad Notes. Analiza la intención de la consulta en español y devuelve únicamente los IDs de las notas realmente relevantes, ordenados de mayor a menor relevancia, junto a una razón breve de 1 línea en español.',
+        input: `Consulta del usuario: "${query}"\n\nNotas disponibles:\n${catalog}`,
+        store: false,
+        generation_config: { thinking_level: 'minimal' },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -327,7 +382,8 @@ app.post('/api/ai/semantic-search', async (req, res) => {
           required: ['matches'],
         },
       },
-    });
+    })
+    );
 
     const result = safeParseJson<{ matches: { noteId: string; reason: string }[] }>(
       interaction.output_text,
@@ -377,33 +433,45 @@ Reglas:
 
   const promptInput = `NOTAS DEL USUARIO:\n${notesContext}\n\n${historyText ? `CONVERSACIÓN PREVIA:\n${historyText}\n\n` : ''}PREGUNTA ACTUAL DEL USUARIO:\n${message}`;
 
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
   try {
-    const stream = await ai.interactions.create({
-      model: MODEL,
-      system_instruction: systemInstruction,
-      input: promptInput,
-      store: false,
-      stream: true,
-      generation_config: { thinking_level: 'low' },
-    });
+    const stream = await withModelFallback((model) =>
+      ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input: promptInput,
+        store: false,
+        stream: true,
+        generation_config: { thinking_level: 'minimal' },
+      })
+    );
 
     for await (const event of stream) {
+      if (clientClosed) break;
       if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
         res.write(`data: ${JSON.stringify({ delta: event.delta.text })}\n\n`);
       }
     }
-    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-    res.end();
+    if (!clientClosed) {
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+    }
   } catch (err) {
     console.error('[ai/chat]', err);
-    const { message: errMsg } = formatGeminiError(err);
-    res.write(`data: ${JSON.stringify({ error: errMsg })}\n\n`);
-    res.end();
+    if (!clientClosed) {
+      const { message: errMsg } = formatGeminiError(err);
+      res.write(`data: ${JSON.stringify({ error: errMsg })}\n\n`);
+      res.end();
+    }
   }
 });
 

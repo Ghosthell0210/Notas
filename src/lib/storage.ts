@@ -2,7 +2,6 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
   limit,
   onSnapshot,
   query,
@@ -236,21 +235,33 @@ export function subscribeUserNotes(
   );
 }
 
-export async function saveCloudNote(uid: string, note: Note): Promise<Note> {
+export async function saveCloudNote(
+  uid: string,
+  note: Note,
+  mode: 'create' | 'update' = 'update'
+): Promise<Note> {
   const safeId = note.id || createSafeId('note');
   const noteWithId = { ...note, id: safeId, ownerId: uid };
   const docPath = `users/${uid}/notes/${safeId}`;
   const ref = doc(db, 'users', uid, 'notes', safeId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
+    if (mode === 'create') {
       const { clean, payload } = buildFirestorePayload(noteWithId, uid, true);
       await setDoc(ref, payload);
       return clean;
-    } else {
+    }
+    try {
       const { clean, payload } = buildFirestorePayload(noteWithId, uid, false);
       await updateDoc(ref, payload);
       return clean;
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'not-found') {
+        const { clean, payload } = buildFirestorePayload(noteWithId, uid, true);
+        await setDoc(ref, payload);
+        return clean;
+      }
+      throw err;
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);

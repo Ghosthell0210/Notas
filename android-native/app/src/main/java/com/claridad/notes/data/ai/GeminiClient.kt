@@ -8,7 +8,9 @@ import com.claridad.notes.data.model.QuickActionResponse
 import com.claridad.notes.data.model.QuickAiAction
 import com.claridad.notes.data.model.SemanticSearchMatch
 import com.claridad.notes.diag.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,13 +27,25 @@ import java.util.concurrent.TimeUnit
 
 class GeminiClient {
     private val mediaType = "application/json; charset=utf-8".toMediaType()
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+    private val primaryClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val fallbackClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     fun isConfigured(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
+
+    private fun candidateModels(): List<String> =
+        listOf(BuildConfig.GEMINI_MODEL, FALLBACK_MODEL)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
     private suspend fun callInteractions(
         op: String,
@@ -46,55 +60,94 @@ class GeminiClient {
             )
         }
 
-        val bodyObj = buildJsonObject {
-            put("model", BuildConfig.GEMINI_MODEL)
-            put("system_instruction", systemInstruction)
-            put("input", input)
-            put("store", false)
-            put("generation_config", buildJsonObject { put("thinking_level", "low") })
-            if (responseSchema != null) {
-                put("response_format", buildJsonObject {
-                    put("type", "text")
-                    put("mime_type", "application/json")
-                    put("schema", responseSchema)
-                })
+        val models = candidateModels()
+        var lastError: IllegalStateException? = null
+
+        for ((index, model) in models.withIndex()) {
+            val hasNext = index < models.lastIndex
+            val httpClient = if (index == 0 && hasNext) primaryClient else fallbackClient
+            val bodyObj = buildJsonObject {
+                put("model", model)
+                put("system_instruction", systemInstruction)
+                put("input", input)
+                put("store", false)
+                put("generation_config", buildJsonObject { put("thinking_level", "minimal") })
+                if (responseSchema != null) {
+                    put("response_format", buildJsonObject {
+                        put("type", "text")
+                        put("mime_type", "application/json")
+                        put("schema", responseSchema)
+                    })
+                }
             }
-        }
 
-        val requestBodyStr = bodyObj.toString()
-        val startMs = System.currentTimeMillis()
-        AppLogger.i("Gemini", "op=$op start model=${BuildConfig.GEMINI_MODEL} inputChars=${input.length} reqBytes=${requestBodyStr.length}")
+            val requestBodyStr = bodyObj.toString()
+            val startMs = System.currentTimeMillis()
+            AppLogger.i(
+                "Gemini",
+                "op=$op start model=$model attempt=${index + 1}/${models.size} inputChars=${input.length} reqBytes=${requestBodyStr.length}"
+            )
 
-        val request = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/interactions")
-            .addHeader("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
-            .addHeader("Content-Type", "application/json")
-            .post(requestBodyStr.toRequestBody(mediaType))
-            .build()
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .addHeader("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
+                .addHeader("Content-Type", "application/json")
+                .post(requestBodyStr.toRequestBody(mediaType))
+                .build()
 
-        try {
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    val elapsedMs = System.currentTimeMillis() - startMs
+                    if (!response.isSuccessful) {
+                        AppLogger.e(
+                            "Gemini",
+                            "op=$op model=$model http=${response.code} elapsedMs=$elapsedMs bodyChars=${raw.length} snippet=${raw.take(240)}"
+                        )
+                        val mapped = IllegalStateException(GeminiResponseParser.mapHttpError(response.code))
+                        if (hasNext && GeminiResponseParser.shouldRetryHttpStatus(response.code)) {
+                            lastError = mapped
+                            AppLogger.w("Gemini", "op=$op retrying with fallback model=${models[index + 1]} after http=${response.code}")
+                            delay(RETRY_BACKOFF_MS)
+                            return@use
+                        }
+                        throw mapped
+                    }
+                    val text = GeminiResponseParser.extractInteractionText(raw)
+                    if (text == null) {
+                        AppLogger.e(
+                            "Gemini",
+                            "op=$op model=$model http=${response.code} elapsedMs=$elapsedMs empty/unparsed text rawChars=${raw.length} snippet=${raw.take(240)}"
+                        )
+                        throw IllegalStateException("Gemini devolvió una respuesta vacía. Inténtalo de nuevo.")
+                    }
+                    AppLogger.i("Gemini", "op=$op ok model=$model http=${response.code} elapsedMs=$elapsedMs textChars=${text.length}")
+                    return@withContext text
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: IllegalStateException) {
+                throw err
+            } catch (err: Exception) {
                 val elapsedMs = System.currentTimeMillis() - startMs
-                if (!response.isSuccessful) {
-                    AppLogger.e("Gemini", "op=$op http=${response.code} elapsedMs=$elapsedMs bodyChars=${raw.length} snippet=${raw.take(240)}")
-                    throw IllegalStateException(GeminiResponseParser.mapHttpError(response.code))
+                AppLogger.e("Gemini", "op=$op model=$model networkError elapsedMs=$elapsedMs type=${err.javaClass.simpleName}", err)
+                val mapped = IllegalStateException(GeminiResponseParser.mapNetworkError(err), err)
+                if (hasNext && GeminiResponseParser.shouldRetryThrowable(err)) {
+                    lastError = mapped
+                    AppLogger.w("Gemini", "op=$op retrying with fallback model=${models[index + 1]} after ${err.javaClass.simpleName}")
+                    delay(RETRY_BACKOFF_MS)
+                } else {
+                    throw mapped
                 }
-                val text = GeminiResponseParser.extractInteractionText(raw)
-                if (text == null) {
-                    AppLogger.e("Gemini", "op=$op http=${response.code} elapsedMs=$elapsedMs empty/unparsed text rawChars=${raw.length} snippet=${raw.take(240)}")
-                    throw IllegalStateException("Gemini devolvió una respuesta vacía. Inténtalo de nuevo.")
-                }
-                AppLogger.i("Gemini", "op=$op ok http=${response.code} elapsedMs=$elapsedMs textChars=${text.length}")
-                text
             }
-        } catch (err: IllegalStateException) {
-            throw err
-        } catch (err: Exception) {
-            val elapsedMs = System.currentTimeMillis() - startMs
-            AppLogger.e("Gemini", "op=$op networkError elapsedMs=$elapsedMs type=${err.javaClass.simpleName}", err)
-            throw IllegalStateException(GeminiResponseParser.mapNetworkError(err), err)
         }
+
+        throw lastError ?: IllegalStateException("No se pudo obtener respuesta de Gemini.")
+    }
+
+    private companion object {
+        const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        const val RETRY_BACKOFF_MS = 450L
     }
 
     suspend fun analyzeNote(

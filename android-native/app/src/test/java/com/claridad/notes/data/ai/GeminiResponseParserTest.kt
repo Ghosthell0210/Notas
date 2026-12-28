@@ -204,4 +204,25 @@ class GeminiResponseParserTest {
         assertTrue(!ctx.contains("Eliminada"))
         assertTrue(ctx.contains("Activa"))
     }
+
+    @Test
+    fun shouldRetryHelpers_matchTransientStatusesAndTimeoutsOnly() {
+        assertTrue(GeminiResponseParser.shouldRetryHttpStatus(429))
+        assertTrue(GeminiResponseParser.shouldRetryHttpStatus(500))
+        assertTrue(GeminiResponseParser.shouldRetryHttpStatus(502))
+        assertTrue(GeminiResponseParser.shouldRetryHttpStatus(503))
+        assertTrue(GeminiResponseParser.shouldRetryHttpStatus(504))
+        assertTrue(!GeminiResponseParser.shouldRetryHttpStatus(400))
+        assertTrue(!GeminiResponseParser.shouldRetryHttpStatus(401))
+        assertTrue(!GeminiResponseParser.shouldRetryHttpStatus(403))
+        assertTrue(!GeminiResponseParser.shouldRetryHttpStatus(404))
+
+        assertTrue(GeminiResponseParser.shouldRetryThrowable(java.net.SocketTimeoutException("timeout")))
+        assertTrue(
+            GeminiResponseParser.shouldRetryThrowable(
+                IllegalStateException("wrapped", java.net.SocketTimeoutException("timeout"))
+            )
+        )
+        assertTrue(!GeminiResponseParser.shouldRetryThrowable(java.net.UnknownHostException("offline")))
+    }
 }
