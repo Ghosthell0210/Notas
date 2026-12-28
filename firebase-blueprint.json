@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "Note": {
+      "title": "Note",
+      "description": "Nota personal con contenido estructurado por IA, etiquetas, tareas y recordatorio opcional.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identificador único de la nota."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID del propietario autenticado."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Título de la nota."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Cuerpo principal de la nota."
+        },
+        "originalContent": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Borrador original guardado antes de aplicar cambios de IA."
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 800,
+          "description": "Resumen breve generado por IA."
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Categoría principal de la nota."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Hasta 10 etiquetas breves."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "Hasta 30 tareas accionables vinculadas a la nota."
+        },
+        "ideas": {
+          "type": "array",
+          "description": "Hasta 8 ideas o sugerencias generadas por IA."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Indica si la nota está fijada."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Indica si la nota está archivada."
+        },
+        "aiEnhanced": {
+          "type": "boolean",
+          "description": "Indica si la nota aplicó mejoras de IA."
+        },
+        "reminder": {
+          "type": "object",
+          "description": "Recordatorio opcional con fecha ISO, estado completado, notificado y repetición."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo de creación del servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo de última actualización del servidor."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "content",
+        "category",
+        "tags",
+        "tasks",
+        "ideas",
+        "pinned",
+        "archived",
+        "aiEnhanced",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Preferencias privadas del usuario.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultCategory": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "browserNotifications": {
+          "type": "boolean"
+        },
+        "localMigrated": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "defaultCategory",
+        "browserNotifications",
+        "localMigrated",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/notes/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/Note"
+      },
+      "description": "Colección privada de notas del usuario."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/UserSettings"
+      },
+      "description": "Preferencias privadas del usuario."
+    }
+  }
+}

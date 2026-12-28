@@ -1,0 +1,59 @@
+name: Compilar APK Nativo (Claridad Notes)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'android-native/**'
+      - '.github/workflows/build-native-apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configurar Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Inyectar google-services.json (opcional)
+        if: ${{ secrets.GOOGLE_SERVICES_JSON_B64 != '' }}
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android-native/app/google-services.json
+
+      - name: Compilar APK Debug Nativo
+        working-directory: android-native
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::warning::Secret GEMINI_API_KEY no configurado. El APK se compilara sin clave de IA."
+          fi
+          gradle :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Renombrar artefacto APK
+        run: |
+          cp android-native/app/build/outputs/apk/debug/app-debug.apk claridad-notes-debug.apk
+
+      - name: Subir APK descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: claridad-notes-native-apk
+          path: claridad-notes-debug.apk
+          retention-days: 30

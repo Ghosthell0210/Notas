@@ -1,0 +1,6 @@
+{
+  "name": "Claridad Notes",
+  "description": "Aplicación de notas y recordatorios en modo oscuro con IA integrada: ordena y corrige ortografía con vista previa, categoriza automáticamente, sugiere ideas y tareas, busca por significado, chatea con tus notas y sincroniza en local y con Google.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,161 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedEmail() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStringList(items, maxItems, maxLen) {
+      return items is list
+        && items.size() <= maxItems
+        && (items.size() == 0 || (items[0] is string && items[0].size() <= maxLen));
+    }
+
+    function isValidTaskList(items) {
+      return items is list
+        && items.size() <= 30
+        && (items.size() == 0 || (
+          items[0] is map
+          && items[0].keys().hasAll(['id', 'text', 'done'])
+          && items[0].keys().hasOnly(['id', 'text', 'done'])
+          && items[0].id is string && items[0].id.size() <= 64
+          && items[0].text is string && items[0].text.size() <= 300
+          && items[0].done is bool
+        ));
+    }
+
+    function isValidReminder(rem) {
+      return rem == null || (
+        rem is map
+        && rem.keys().hasAll(['dueAt', 'completed', 'notified', 'repeat'])
+        && rem.keys().hasOnly(['dueAt', 'completed', 'notified', 'repeat'])
+        && rem.dueAt is string && rem.dueAt.size() >= 10 && rem.dueAt.size() <= 64
+        && rem.completed is bool
+        && rem.notified is bool
+        && rem.repeat in ['none', 'daily', 'weekly', 'monthly']
+      );
+    }
+
+    function isValidNote(data, userId, noteId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'content', 'category',
+          'tags', 'tasks', 'ideas', 'pinned', 'archived',
+          'aiEnhanced', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'content', 'originalContent',
+          'summary', 'category', 'tags', 'tasks', 'ideas',
+          'pinned', 'archived', 'aiEnhanced', 'reminder',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == noteId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() <= 160
+        && data.content is string && data.content.size() <= 20000
+        && (!('originalContent' in data) || (data.originalContent is string && data.originalContent.size() <= 20000))
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 800))
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && isValidStringList(data.tags, 10, 40)
+        && isValidTaskList(data.tasks)
+        && isValidStringList(data.ideas, 8, 300)
+        && data.pinned is bool
+        && data.archived is bool
+        && data.aiEnhanced is bool
+        && (!('reminder' in data) || isValidReminder(data.reminder))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'defaultCategory', 'browserNotifications', 'localMigrated', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'defaultCategory', 'browserNotifications', 'localMigrated', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.defaultCategory is string && data.defaultCategory.size() >= 1 && data.defaultCategory.size() <= 60
+        && data.browserNotifications is bool
+        && data.localMigrated is bool
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/notes/{noteId} {
+      allow get: if isValidId(noteId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(noteId)
+        && isValidNote(incoming(), userId, noteId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(noteId)
+        && isValidNote(incoming(), userId, noteId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'content', 'originalContent', 'summary', 'category',
+          'tags', 'tasks', 'ideas', 'pinned', 'archived',
+          'aiEnhanced', 'reminder', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(noteId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isValidId(settingId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(settingId)
+        && isValidSettings(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(settingId)
+        && isValidSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'defaultCategory', 'browserNotifications', 'localMigrated', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(settingId);
+    }
+  }
+}
