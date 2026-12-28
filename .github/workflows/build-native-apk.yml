@@ -65,7 +65,11 @@ jobs:
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "::warning::Secret GEMINI_API_KEY no configurado. El APK se compilara sin clave de IA."
           fi
-          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace --no-daemon
+          # Room/KSP comparte la carpeta de esquemas entre variantes.
+          # Compilar Debug y Release en procesos separados evita que ambos
+          # procesadores lean/escriban simultaneamente el mismo JSON.
+          gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+          gradle :app:assembleRelease --stacktrace --no-daemon
 
       - name: Subir reportes de pruebas (si fallan)
         if: failure()
